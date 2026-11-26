@@ -132,28 +132,37 @@ class JobRepository {
 
   /// Initiates a T-Bank Safe Deal payment session and returns the checkout URL
   /// POST /api/payments/tinkoff/init
-  Future<String> initiateSafeDealPayment(String jobId) async {
+  Future<String> initiateSafeDealPayment(
+    String jobId, {
+    String? savedCardId,
+  }) async {
     try {
       final response = await _api.dio.post(
-        '/payments/tinkoff/init',
-        data: {'jobId': jobId},
+        '/payments/tinkoff/init', // keep your existing endpoint path if different
+        data: {
+          'jobId': jobId,
+          if (savedCardId != null && savedCardId.trim().isNotEmpty)
+            'savedCardId': savedCardId.trim(),
+        },
       );
 
-      final data = response.data is Map
+      final map = response.data is Map
           ? JsonMap.from(response.data as Map)
           : <String, dynamic>{};
+      final data = map['data'] is Map ? JsonMap.from(map['data'] as Map) : map;
 
       final paymentUrl =
           (data['paymentUrl'] ??
                   data['PaymentURL'] ??
+                  data['payment_url'] ??
                   data['url'] ??
-                  (data['data'] is Map ? data['data']['paymentUrl'] : null))
-              ?.toString();
+                  '')
+              .toString()
+              .trim();
 
-      if (paymentUrl == null || paymentUrl.isEmpty) {
+      if (paymentUrl.isEmpty) {
         throw ApiException('Не удалось получить ссылку на оплату');
       }
-
       return paymentUrl;
     } catch (e) {
       if (e is ApiException) rethrow;
@@ -171,6 +180,7 @@ class JobRepository {
     required String timing,
     String? budget,
     String? city,
+    String paymentMethod = 'CARD',
     required List<File> localPhotos,
   }) async {
     try {
@@ -188,11 +198,14 @@ class JobRepository {
         ),
       );
 
-      // 2. Parse optional budget string safely
+      // 2. Parse optional budget string safely into RUB and integer kopeks
       final cleanBudget = budget?.replaceAll(RegExp(r'[^\d.]'), '').trim();
       final double? parsedBudget =
           (cleanBudget != null && cleanBudget.isNotEmpty)
           ? double.tryParse(cleanBudget)
+          : null;
+      final int? totalAmountKopeks = (parsedBudget != null && parsedBudget > 0)
+          ? (parsedBudget * 100).round()
           : null;
 
       // 3. Submit job payload matching backend CreateJobSchema
@@ -205,7 +218,10 @@ class JobRepository {
           'pickup_address': address.trim(),
           'timing': timing,
           'photos': uploadedUrls,
+
           if (parsedBudget != null && parsedBudget > 0) 'budget': parsedBudget,
+          if (totalAmountKopeks != null)
+            'total_amount_kopeks': totalAmountKopeks,
           if (city != null && city.trim().isNotEmpty) 'city': city.trim(),
         },
       );
@@ -231,6 +247,7 @@ class JobRepository {
     required String timing,
     String? budget,
     String? city,
+    String? paymentMethod,
     required List<String> existingPhotos,
     required List<File> newPhotos,
   }) async {
@@ -253,11 +270,14 @@ class JobRepository {
 
       final allPhotos = [...existingPhotos, ...uploadedUrls];
 
-      // 2. Parse optional budget string safely
+      // 2. Parse optional budget string safely into RUB and integer kopeks
       final cleanBudget = budget?.replaceAll(RegExp(r'[^\d.]'), '').trim();
       final double? parsedBudget =
           (cleanBudget != null && cleanBudget.isNotEmpty)
           ? double.tryParse(cleanBudget)
+          : null;
+      final int? totalAmountKopeks = (parsedBudget != null && parsedBudget > 0)
+          ? (parsedBudget * 100).round()
           : null;
 
       // 3. Send PATCH request matching backend UpdateJobSchema
@@ -273,6 +293,9 @@ class JobRepository {
           'budget': (parsedBudget != null && parsedBudget > 0)
               ? parsedBudget
               : null,
+          if (totalAmountKopeks != null)
+            'total_amount_kopeks': totalAmountKopeks,
+
           if (city != null && city.trim().isNotEmpty) 'city': city.trim(),
         },
       );

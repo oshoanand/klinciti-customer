@@ -142,17 +142,6 @@ class CustomerJobMutationNotifier extends StateNotifier<bool> {
     }
   }
 
-  Future<String> initiateSafeDealPayment(String jobId) async {
-    state = true;
-    try {
-      return await _ref
-          .read(jobRepositoryProvider)
-          .initiateSafeDealPayment(jobId);
-    } finally {
-      if (mounted) state = false;
-    }
-  }
-
   /// Creates a new job and refreshes dashboard stats and PENDING job lists
   Future<CustomerJobModel> createJob({
     required String categoryId,
@@ -162,8 +151,16 @@ class CustomerJobMutationNotifier extends StateNotifier<bool> {
     required String timing,
     String? budget,
     String? city,
+    String paymentMethod = 'CARD',
     required List<File> localPhotos,
   }) async {
+    if (state) {
+      throw StateError('Заявка уже отправляется');
+    }
+
+    final cleanBudget = budget?.trim();
+    final cleanCity = city?.trim();
+
     state = true;
     try {
       final created = await _ref
@@ -174,8 +171,11 @@ class CustomerJobMutationNotifier extends StateNotifier<bool> {
             description: description,
             address: address,
             timing: timing,
-            budget: budget,
-            city: city,
+            budget: (cleanBudget == null || cleanBudget.isEmpty)
+                ? null
+                : cleanBudget,
+            city: (cleanCity == null || cleanCity.isEmpty) ? null : cleanCity,
+
             localPhotos: localPhotos,
           );
 
@@ -189,7 +189,7 @@ class CustomerJobMutationNotifier extends StateNotifier<bool> {
     }
   }
 
-  /// Updates a PENDING job and invalidates detail, list, and stats caches
+  /// Updates an existing PENDING job and refreshes lists and stats
   Future<CustomerJobModel> updateJob({
     required String jobId,
     required String categoryId,
@@ -199,9 +199,17 @@ class CustomerJobMutationNotifier extends StateNotifier<bool> {
     required String timing,
     String? budget,
     String? city,
+    String? paymentMethod,
     required List<String> existingPhotos,
     required List<File> newPhotos,
   }) async {
+    if (state) {
+      throw StateError('Изменения уже сохраняются');
+    }
+
+    final cleanBudget = budget?.trim();
+    final cleanCity = city?.trim();
+
     state = true;
     try {
       final updated = await _ref
@@ -213,13 +221,37 @@ class CustomerJobMutationNotifier extends StateNotifier<bool> {
             description: description,
             address: address,
             timing: timing,
-            budget: budget,
-            city: city,
+            budget: (cleanBudget == null || cleanBudget.isEmpty)
+                ? null
+                : cleanBudget,
+            city: (cleanCity == null || cleanCity.isEmpty) ? null : cleanCity,
+
             existingPhotos: existingPhotos,
             newPhotos: newPhotos,
           );
-      _invalidateJobProviders(jobId);
+
+      _ref.invalidate(customerJobStatsProvider);
+      _ref.invalidate(customerJobsListProvider('PENDING'));
+      _ref.invalidate(customerJobsListProvider('ALL'));
+      // If you have a single-job detail provider, also invalidate it here:
+      // _ref.invalidate(customerJobDetailProvider(jobId));
+
       return updated;
+    } finally {
+      if (mounted) state = false;
+    }
+  }
+
+  /// Initiates Safe Deal card payment (with optional linked savedCardId)
+  Future<String> initiateSafeDealPayment(
+    String jobId, {
+    String? savedCardId,
+  }) async {
+    state = true;
+    try {
+      return await _ref
+          .read(jobRepositoryProvider)
+          .initiateSafeDealPayment(jobId, savedCardId: savedCardId);
     } finally {
       if (mounted) state = false;
     }

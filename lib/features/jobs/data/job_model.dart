@@ -56,6 +56,11 @@ class CustomerJobModel {
   final String status;
   final String? paymentStatus;
   final String? paymentMethod;
+  final int totalAmountKopeks;
+  final int platformCommissionKopeks;
+  final DateTime? workerCashConfirmedAt;
+  final DateTime? customerCashConfirmedAt;
+  final String? cashDisputeReason;
   final String timing;
   final DateTime? createdAt;
   final DateTime? updatedAt;
@@ -71,6 +76,7 @@ class CustomerJobModel {
   final String? workerImage;
   final String? workerMobile;
   final double? workerRating;
+  final bool workerCanAcceptCash;
 
   // Category metadata
   final String? categoryName;
@@ -87,6 +93,11 @@ class CustomerJobModel {
     required this.status,
     this.paymentStatus,
     this.paymentMethod,
+    this.totalAmountKopeks = 0,
+    this.platformCommissionKopeks = 0,
+    this.workerCashConfirmedAt,
+    this.customerCashConfirmedAt,
+    this.cashDisputeReason,
     required this.timing,
     this.createdAt,
     this.updatedAt,
@@ -100,29 +111,55 @@ class CustomerJobModel {
     this.workerImage,
     this.workerMobile,
     this.workerRating,
+    this.workerCanAcceptCash = true,
     this.categoryName,
     this.subcategoryName,
   });
 
+  bool get isCashJob => paymentMethod?.toUpperCase() == 'CASH';
+
+  bool get isCashConfirmed =>
+      isCashJob && paymentStatus?.toUpperCase() == 'CASH_CONFIRMED';
+
+  bool get isCashDisputed =>
+      isCashJob && paymentStatus?.toUpperCase() == 'DISPUTED';
+
+  /// COMPLETED cash job where customer has selected CASH and confirmation is pending
+  bool get isCashConfirmationPending {
+    if (!isCashJob || status != 'COMPLETED') return false;
+    return paymentStatus?.toUpperCase() == 'CASH_DUE';
+  }
+
   /// Matches backend PAYMENT_PENDING logic:
-  /// COMPLETED job where payment is NULL, PENDING, FAILED, or CANCELED
+  /// COMPLETED job where payment is NULL, PENDING, CASH_DUE, FAILED, or CANCELED
   bool get isPaymentPending {
     if (status != 'COMPLETED') return false;
     final p = paymentStatus?.toUpperCase();
     return p == null ||
         p.isEmpty ||
         p == 'PENDING' ||
+        p == 'CASH_DUE' ||
         p == 'FAILED' ||
         p == 'CANCELED';
   }
 
+  /// True only when the customer should see the online card checkout CTA
+  bool get isCardPaymentPending => isPaymentPending && !isCashJob;
+
   /// Matches backend PAID logic:
-  /// COMPLETED job where payment is PAID, CAPTURED, or AUTHORIZED
+  /// COMPLETED job where payment is PAID, CAPTURED, AUTHORIZED, or CASH_CONFIRMED
   bool get isPaid {
     if (status != 'COMPLETED') return false;
     final p = paymentStatus?.toUpperCase();
-    return p == 'PAID' || p == 'CAPTURED' || p == 'AUTHORIZED';
+    return p == 'PAID' ||
+        p == 'CAPTURED' ||
+        p == 'AUTHORIZED' ||
+        p == 'CASH_CONFIRMED';
   }
+
+  /// Effective total in kopeks (falls back to budget if backend field is 0)
+  int get effectiveAmountKopeks =>
+      totalAmountKopeks > 0 ? totalAmountKopeks : (budget * 100).round();
 
   String get timingLabel {
     switch (timing.toLowerCase()) {
@@ -142,6 +179,8 @@ class CustomerJobModel {
   factory CustomerJobModel.fromJson(JsonMap rawJson) {
     final JsonMap json = rawJson['data'] is Map
         ? JsonMap.from(rawJson['data'] as Map)
+        : rawJson['job'] is Map
+        ? JsonMap.from(rawJson['job'] as Map)
         : rawJson;
 
     List<String> parseStringList(dynamic value) {
@@ -159,24 +198,68 @@ class CustomerJobModel {
       return DateTime.tryParse(value.toString());
     }
 
+    int parseKopeks(dynamic value) {
+      if (value == null) return 0;
+      if (value is int) return value;
+      if (value is num) return value.round();
+      return int.tryParse(value.toString()) ?? 0;
+    }
+
+    bool parseBool(dynamic value, {bool fallback = true}) {
+      if (value == null) return fallback;
+      if (value is bool) return value;
+      final normalized = value.toString().trim().toLowerCase();
+      if (normalized == 'true' || normalized == '1') return true;
+      if (normalized == 'false' || normalized == '0') return false;
+      return fallback;
+    }
+
+    String? parseNonEmptyUpper(dynamic value) {
+      final s = value?.toString().trim();
+      if (s == null || s.isEmpty) return null;
+      return s.toUpperCase();
+    }
+
+    final parsedBudget =
+        double.tryParse((json['budget'] ?? '0').toString()) ?? 0.0;
+    final rawTotalKopeks = parseKopeks(
+      json['total_amount_kopeks'] ?? json['totalAmountKopeks'],
+    );
+    final rawRating = json['worker_rating'] ?? json['workerRating'];
+
     return CustomerJobModel(
       id: (json['id'] ?? '').toString(),
       description: (json['description'] ?? '').toString(),
-
       categoryId: (json['category_id'] ?? json['categoryId'])?.toString(),
       subcategoryIds: parseStringList(
         json['subcategory_ids'] ?? json['subcategoryIds'],
       ),
-      budget: double.tryParse((json['budget'] ?? '0').toString()) ?? 0.0,
+      budget: parsedBudget,
       city: (json['city'] ?? 'Не указан').toString(),
       pickupAddress: (json['pickup_address'] ?? json['pickupAddress'] ?? '')
           .toString(),
       status: (json['status'] ?? 'PENDING').toString().toUpperCase(),
-      paymentStatus: (json['payment_status'] ?? json['paymentStatus'])
-          ?.toString()
-          .toUpperCase(),
-      paymentMethod: (json['payment_method'] ?? json['paymentMethod'])
-          ?.toString(),
+      paymentStatus: parseNonEmptyUpper(
+        json['payment_status'] ?? json['paymentStatus'],
+      ),
+      paymentMethod: parseNonEmptyUpper(
+        json['payment_method'] ?? json['paymentMethod'],
+      ),
+      totalAmountKopeks: rawTotalKopeks > 0
+          ? rawTotalKopeks
+          : (parsedBudget * 100).round(),
+      platformCommissionKopeks: parseKopeks(
+        json['platform_commission_kopeks'] ?? json['platformCommissionKopeks'],
+      ),
+      workerCashConfirmedAt: parseDate(
+        json['worker_cash_confirmed_at'] ?? json['workerCashConfirmedAt'],
+      ),
+      customerCashConfirmedAt: parseDate(
+        json['customer_cash_confirmed_at'] ?? json['customerCashConfirmedAt'],
+      ),
+      cashDisputeReason:
+          (json['cash_dispute_reason'] ?? json['cashDisputeReason'])
+              ?.toString(),
       timing: (json['timing'] ?? 'flexible').toString(),
       createdAt: parseDate(json['created_at'] ?? json['createdAt']),
       updatedAt: parseDate(json['updated_at'] ?? json['updatedAt']),
@@ -193,9 +276,13 @@ class CustomerJobModel {
       workerName: (json['worker_name'] ?? json['workerName'])?.toString(),
       workerImage: (json['worker_image'] ?? json['workerImage'])?.toString(),
       workerMobile: (json['worker_mobile'] ?? json['workerMobile'])?.toString(),
-      workerRating: json['worker_rating'] != null
-          ? double.tryParse(json['worker_rating'].toString())
+      workerRating: rawRating != null
+          ? double.tryParse(rawRating.toString())
           : null,
+      workerCanAcceptCash: parseBool(
+        json['worker_can_accept_cash'] ?? json['workerCanAcceptCash'],
+        fallback: true,
+      ),
       categoryName: (json['category_name'] ?? json['categoryName'])?.toString(),
       subcategoryName: (json['subcategory_name'] ?? json['subcategoryName'])
           ?.toString(),

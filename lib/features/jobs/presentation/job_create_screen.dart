@@ -113,7 +113,7 @@ class JobCreateScreen extends ConsumerWidget {
             ),
           ),
 
-          // Main reusable job form
+          // Main reusable job form (no payment method needed at creation)
           Expanded(
             child: JobFormWidget(
               title: 'Опубликовать заявку',
@@ -144,7 +144,6 @@ class JobCreateScreen extends ConsumerWidget {
                 }
 
                 try {
-                  // Upload photos to MinIO and POST /api/jobs/create
                   final createdJob = await ref
                       .read(customerJobMutationProvider.notifier)
                       .createJob(
@@ -152,6 +151,7 @@ class JobCreateScreen extends ConsumerWidget {
                         subcategoryIds: data.subcategoryIds,
                         description: data.description,
                         address: data.address,
+                        city: data.city,
                         timing: data.timing,
                         budget: data.budget,
                         localPhotos: newPhotos,
@@ -168,7 +168,6 @@ class JobCreateScreen extends ConsumerWidget {
                     ),
                   );
 
-                  // Open the newly created job detail screen cleanly
                   if (context.canPop()) {
                     context.pushReplacement(
                       '${AppRoutes.jobDetail}/${createdJob.id}',

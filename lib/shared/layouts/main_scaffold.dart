@@ -3,8 +3,8 @@ import 'package:flutter_lucide/flutter_lucide.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
-import '../../features/auth/providers/auth_provider.dart';
 import '../../features/auth/presentation/auth_bottom_sheet.dart';
+import '../../features/auth/providers/auth_provider.dart';
 import '../../features/chat/providers/chat_sessions_provider.dart';
 import 'profile_drawer.dart';
 
@@ -19,18 +19,26 @@ class MainScaffold extends ConsumerStatefulWidget {
 
 class _MainScaffoldState extends ConsumerState<MainScaffold> {
   final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
+  bool _isDrawerOpen = false;
 
-  void _onTabClick(int index) {
+  Future<void> _onTabClick(int index) async {
     if (index == 3) {
       _scaffoldKey.currentState?.openDrawer();
       return;
     }
 
+    // 1. Require authentication for Create Job (1) and Chat (2)
     if (index == 1 || index == 2) {
       if (!ref.read(isAuthenticatedProvider)) {
-        showAuthBottomSheet(context);
-        return;
+        await showAuthBottomSheet(context);
+        if (!mounted || !ref.read(isAuthenticatedProvider)) return;
       }
+    }
+
+    // 2. Require verified phone & terms before opening Create Job (1)
+    if (index == 1 && ref.read(requiresOAuthOnboardingProvider)) {
+      await showOAuthCompletionSheet(context);
+      if (!mounted || ref.read(requiresOAuthOnboardingProvider)) return;
     }
 
     widget.navigationShell.goBranch(
@@ -42,22 +50,36 @@ class _MainScaffoldState extends ConsumerState<MainScaffold> {
   @override
   Widget build(BuildContext context) {
     final currentIndex = widget.navigationShell.currentIndex;
+    final isAuthenticated = ref.watch(isAuthenticatedProvider);
+    final needsOAuthCompletion = ref.watch(requiresOAuthOnboardingProvider);
 
-    // Use the standalone unread count provider for optimized rebuilds
-    final totalUnreadCount = ref.watch(totalUnreadChatCountProvider);
+    // Avoid activating chat providers or showing stale unread badges for guests
+    final totalUnreadCount = isAuthenticated
+        ? ref.watch(totalUnreadChatCountProvider)
+        : 0;
 
-    // PopScope intercepts the Android Back Button to route to Home instead of exiting
+    // PopScope closes an open drawer first, then routes back to Home before exiting
     return PopScope(
-      canPop: currentIndex == 0,
+      canPop: currentIndex == 0 && !_isDrawerOpen,
       onPopInvokedWithResult: (didPop, result) {
         if (didPop) return;
+        if (_isDrawerOpen ||
+            (_scaffoldKey.currentState?.isDrawerOpen ?? false)) {
+          _scaffoldKey.currentState?.closeDrawer();
+          return;
+        }
         if (currentIndex != 0) {
-          _onTabClick(0);
+          widget.navigationShell.goBranch(0);
         }
       },
       child: Scaffold(
         key: _scaffoldKey,
         drawer: const ProfileDrawer(),
+        onDrawerChanged: (isOpened) {
+          if (_isDrawerOpen != isOpened) {
+            setState(() => _isDrawerOpen = isOpened);
+          }
+        },
         body: widget.navigationShell,
         extendBody: true,
         bottomNavigationBar: Container(
@@ -77,41 +99,45 @@ class _MainScaffoldState extends ConsumerState<MainScaffold> {
               ),
             ],
           ),
-          child: SafeArea(
-            top: false,
-            bottom: false,
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 12),
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.spaceAround,
-                children: [
-                  _NavItem(
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 10),
+            child: Row(
+              children: [
+                Expanded(
+                  child: _NavItem(
                     icon: LucideIcons.house,
                     label: 'Главная',
                     isSelected: currentIndex == 0,
                     onTap: () => _onTabClick(0),
                   ),
-                  _NavItem(
+                ),
+                Expanded(
+                  child: _NavItem(
                     icon: LucideIcons.plus,
                     label: 'Создать',
                     isSelected: currentIndex == 1,
                     onTap: () => _onTabClick(1),
                   ),
-                  _NavItem(
+                ),
+                Expanded(
+                  child: _NavItem(
                     icon: LucideIcons.message_circle_more,
                     label: 'Чат',
                     isSelected: currentIndex == 2,
                     badge: totalUnreadCount,
                     onTap: () => _onTabClick(2),
                   ),
-                  _NavItem(
+                ),
+                Expanded(
+                  child: _NavItem(
                     icon: LucideIcons.user,
                     label: 'Профиль',
-                    isSelected: false,
+                    isSelected: _isDrawerOpen,
+                    showAlertDot: needsOAuthCompletion,
                     onTap: () => _onTabClick(3),
                   ),
-                ],
-              ),
+                ),
+              ],
             ),
           ),
         ),
@@ -121,11 +147,15 @@ class _MainScaffoldState extends ConsumerState<MainScaffold> {
 }
 
 class _NavItem extends StatelessWidget {
+  static const Color _activeColor = Color(0xFFE0780F);
+  static const Color _inactiveColor = Color(0xFF898784);
+
   final IconData icon;
   final String label;
   final bool isSelected;
   final VoidCallback onTap;
   final int badge;
+  final bool showAlertDot;
 
   const _NavItem({
     required this.icon,
@@ -133,71 +163,97 @@ class _NavItem extends StatelessWidget {
     required this.isSelected,
     required this.onTap,
     this.badge = 0,
+    this.showAlertDot = false,
   });
+
   @override
   Widget build(BuildContext context) {
-    final color = isSelected
-        ? const Color.fromARGB(255, 224, 120, 15) // or const Color(0xFFE0780F)
-        : Colors.grey.shade400;
+    final color = isSelected ? _activeColor : _inactiveColor;
 
-    return GestureDetector(
-      onTap: onTap,
-      behavior: HitTestBehavior.opaque,
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Stack(
-            clipBehavior: Clip.none,
+    return Semantics(
+      button: true,
+      selected: isSelected,
+      label: label,
+      child: GestureDetector(
+        onTap: onTap,
+        behavior: HitTestBehavior.opaque,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 2),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
             children: [
-              Icon(icon, color: color, size: 24),
-              Positioned(
-                right: -6,
-                top: -6,
-                child: AnimatedSwitcher(
-                  duration: const Duration(milliseconds: 300),
-                  transitionBuilder:
-                      (Widget child, Animation<double> animation) {
-                        return ScaleTransition(scale: animation, child: child);
-                      },
-                  child: badge > 0
-                      ? Container(
-                          key: ValueKey<int>(badge),
-                          padding: const EdgeInsets.all(4),
-                          constraints: const BoxConstraints(
-                            minWidth: 18,
-                            minHeight: 18,
-                          ),
-                          decoration: const BoxDecoration(
-                            color: Color(0xFFEF4444),
-                            shape: BoxShape.circle,
-                          ),
-                          alignment: Alignment.center,
-                          child: Text(
-                            badge > 99 ? '99+' : badge.toString(),
-                            textAlign: TextAlign.center,
-                            style: const TextStyle(
-                              color: Colors.white,
-                              fontSize: 9,
-                              fontWeight: FontWeight.bold,
-                              height: 1,
+              Stack(
+                clipBehavior: Clip.none,
+                children: [
+                  Icon(icon, color: color, size: 24),
+                  if (badge > 0 || showAlertDot)
+                    Positioned(
+                      right: badge > 0 ? -8 : -3,
+                      top: badge > 0 ? -6 : -2,
+                      child: badge > 0
+                          ? AnimatedSwitcher(
+                              duration: const Duration(milliseconds: 250),
+                              transitionBuilder: (child, animation) =>
+                                  ScaleTransition(
+                                    scale: animation,
+                                    child: child,
+                                  ),
+                              child: Container(
+                                key: ValueKey<int>(badge),
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 5,
+                                  vertical: 2,
+                                ),
+                                constraints: const BoxConstraints(
+                                  minWidth: 18,
+                                  minHeight: 18,
+                                ),
+                                decoration: const BoxDecoration(
+                                  color: Color(0xFFEF4444),
+                                  shape: BoxShape.circle,
+                                ),
+                                alignment: Alignment.center,
+                                child: Text(
+                                  badge > 99 ? '99+' : badge.toString(),
+                                  textAlign: TextAlign.center,
+                                  style: const TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 9,
+                                    fontWeight: FontWeight.bold,
+                                    height: 1,
+                                  ),
+                                ),
+                              ),
+                            )
+                          : Container(
+                              width: 9,
+                              height: 9,
+                              decoration: BoxDecoration(
+                                color: _activeColor,
+                                shape: BoxShape.circle,
+                                border: Border.all(
+                                  color: Colors.white,
+                                  width: 1.5,
+                                ),
+                              ),
                             ),
-                          ),
-                        )
-                      : const SizedBox.shrink(key: ValueKey<int>(0)),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 4),
+              Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: color,
+                  fontWeight: isSelected ? FontWeight.bold : FontWeight.w500,
+                  fontSize: 10,
                 ),
               ),
             ],
           ),
-          const SizedBox(height: 4),
-          Text(
-            label,
-            style: TextStyle(
-              color: color,
-              fontWeight: isSelected ? FontWeight.bold : FontWeight.w500,
-              fontSize: 10,
-            ),
-          ),
-        ],
+        ),
       ),
     );
   }
@@ -225,18 +281,25 @@ class FadeIndexedStack extends StatefulWidget {
 
 class _FadeIndexedStackState extends State<FadeIndexedStack>
     with SingleTickerProviderStateMixin {
-  late AnimationController _controller;
+  late final AnimationController _controller;
 
   @override
   void initState() {
     super.initState();
-    _controller = AnimationController(vsync: this, duration: widget.duration);
-    _controller.forward();
+    // Start fully visible so cold start does not flash blank
+    _controller = AnimationController(
+      vsync: this,
+      duration: widget.duration,
+      value: 1.0,
+    );
   }
 
   @override
   void didUpdateWidget(FadeIndexedStack oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (widget.duration != oldWidget.duration) {
+      _controller.duration = widget.duration;
+    }
     if (widget.index != oldWidget.index) {
       _controller.forward(from: 0.0);
     }

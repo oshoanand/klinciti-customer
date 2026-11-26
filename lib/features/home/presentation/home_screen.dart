@@ -85,19 +85,19 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
           elevation: 0,
           title: const Row(
             mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(LucideIcons.recycle, color: Color(0xFF38BDF8), size: 22),
-              SizedBox(width: 8),
-              Text(
-                'Klinciti',
-                style: TextStyle(
-                  color: Colors.white,
-                  fontWeight: FontWeight.w800,
-                  fontSize: 21,
-                  letterSpacing: -0.4,
-                ),
-              ),
-            ],
+            // children: [
+            //   Icon(LucideIcons.recycle, color: Color(0xFF38BDF8), size: 22),
+            //   SizedBox(width: 8),
+            //   Text(
+            //     'Klinciti',
+            //     style: TextStyle(
+            //       color: Colors.white,
+            //       fontWeight: FontWeight.w800,
+            //       fontSize: 21,
+            //       letterSpacing: -0.4,
+            //     ),
+            //   ),
+            // ],
           ),
           actions: [
             if (isAuth) ...[
@@ -105,7 +105,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
               IconButton(
                 tooltip: 'Мои заказы',
                 icon: const Icon(
-                  LucideIcons.clipboard_list,
+                  LucideIcons.list,
                   color: Colors.white,
                   size: 22,
                 ),

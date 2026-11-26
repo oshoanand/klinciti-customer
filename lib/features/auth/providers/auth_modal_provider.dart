@@ -1,10 +1,19 @@
+import 'package:dio/dio.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/network/api_client.dart';
 import '../../../core/network/api_exceptions.dart';
+import '../services/oauth_service.dart';
 import 'auth_provider.dart';
 
-enum AuthStep { login, register, forgotPassword, otp, resetPassword }
+enum AuthStep {
+  login,
+  register,
+  forgotPassword,
+  otp,
+  resetPassword,
+  completeOAuth,
+}
 
 enum OtpContext { auth, register, reset }
 
@@ -14,6 +23,8 @@ class AuthModalState {
   final String identifier;
   final String verifiedOtp;
   final bool isLoading;
+  final OAuthProviderType? activeOAuthProvider;
+  final bool oauthOtpSent;
   final String? alertMessage;
   final bool isErrorAlert;
 
@@ -23,9 +34,13 @@ class AuthModalState {
     this.identifier = '',
     this.verifiedOtp = '',
     this.isLoading = false,
+    this.activeOAuthProvider,
+    this.oauthOtpSent = false,
     this.alertMessage,
     this.isErrorAlert = false,
   });
+
+  bool get isAnyLoading => isLoading || activeOAuthProvider != null;
 
   AuthModalState copyWith({
     AuthStep? step,
@@ -33,6 +48,9 @@ class AuthModalState {
     String? identifier,
     String? verifiedOtp,
     bool? isLoading,
+    OAuthProviderType? activeOAuthProvider,
+    bool clearOAuthProvider = false,
+    bool? oauthOtpSent,
     String? alertMessage,
     bool? isErrorAlert,
     bool clearAlert = false,
@@ -43,6 +61,10 @@ class AuthModalState {
       identifier: identifier ?? this.identifier,
       verifiedOtp: verifiedOtp ?? this.verifiedOtp,
       isLoading: isLoading ?? this.isLoading,
+      activeOAuthProvider: clearOAuthProvider
+          ? null
+          : (activeOAuthProvider ?? this.activeOAuthProvider),
+      oauthOtpSent: oauthOtpSent ?? this.oauthOtpSent,
       alertMessage: clearAlert ? null : (alertMessage ?? this.alertMessage),
       isErrorAlert: isErrorAlert ?? this.isErrorAlert,
     );
@@ -51,19 +73,34 @@ class AuthModalState {
 
 final authModalProvider =
     StateNotifierProvider.autoDispose<AuthModalNotifier, AuthModalState>((ref) {
-      return AuthModalNotifier(ref.watch(apiClientProvider), ref);
+      return AuthModalNotifier(
+        ref.watch(apiClientProvider),
+        ref.watch(oauthServiceProvider),
+        ref,
+      );
     });
 
 class AuthModalNotifier extends StateNotifier<AuthModalState> {
   final ApiClient _api;
+  final OAuthService _oauth;
   final Ref _ref;
 
-  AuthModalNotifier(this._api, this._ref) : super(AuthModalState());
+  AuthModalNotifier(this._api, this._oauth, this._ref)
+    : super(AuthModalState());
 
   void setStep(AuthStep step) =>
       state = state.copyWith(step: step, clearAlert: true);
 
   void clearAlert() => state = state.copyWith(clearAlert: true);
+
+  void resetOAuthPhoneEntry() =>
+      state = state.copyWith(oauthOtpSent: false, clearAlert: true);
+
+  String _extractErrorMessage(Object e) {
+    if (e is ApiException) return e.message;
+    if (e is DioException) return ApiException.fromDioException(e).message;
+    return e.toString().replaceFirst('Exception: ', '');
+  }
 
   // 1. LOGIN ROUTE
   Future<bool> login(String identifier, String password) async {
@@ -78,7 +115,6 @@ class AuthModalNotifier extends StateNotifier<AuthModalState> {
         data: {'identifier': identifier, 'password': password},
       );
 
-      // Backend returns 200 with needsVerification if OTP is required
       if (res.data['needsVerification'] == true) {
         state = state.copyWith(
           isLoading: false,
@@ -87,28 +123,147 @@ class AuthModalNotifier extends StateNotifier<AuthModalState> {
           alertMessage: 'Необходимо подтвердить аккаунт. Код отправлен.',
           isErrorAlert: false,
         );
-        return false; // Wait for OTP
+        return false;
       }
 
-      // Delegate saving the session to the global AuthController!
       await _ref.read(authControllerProvider).saveSession(res.data);
 
       state = state.copyWith(isLoading: false);
-      return true; // Success, close modal
+      return true;
     } catch (e) {
-      final error = e is ApiException
-          ? e
-          : ApiException.fromDioException(e as dynamic);
       state = state.copyWith(
         isLoading: false,
-        alertMessage: error.message,
+        alertMessage: _extractErrorMessage(e),
         isErrorAlert: true,
       );
       return false;
     }
   }
 
-  // 2. REGISTER ROUTE
+  // 2. OAUTH LOGIN / REGISTER (YANDEX ID, VK ID, MAIL.RU)
+  Future<bool> loginWithOAuth(
+    OAuthProviderType provider, {
+    bool termsAccepted = false,
+  }) async {
+    if (state.isAnyLoading) return false;
+
+    state = state.copyWith(activeOAuthProvider: provider, clearAlert: true);
+
+    try {
+      final authResult = await _oauth.authenticate(provider);
+
+      final requiresOnboarding = await _ref
+          .read(authControllerProvider)
+          .exchangeOAuth(
+            authResult.toExchangePayload(termsAccepted: termsAccepted),
+          );
+
+      if (requiresOnboarding) {
+        final user = _ref.read(currentUserProvider);
+        final existingMobile = (user?['mobile'] ?? '').toString().trim();
+
+        state = state.copyWith(
+          clearOAuthProvider: true,
+          step: AuthStep.completeOAuth,
+          identifier: existingMobile,
+          oauthOtpSent: false,
+          clearAlert: true,
+        );
+        return false; // Keep modal open for phone + terms completion
+      }
+
+      state = state.copyWith(clearOAuthProvider: true);
+      return true; // Fully completed -> close modal
+    } on OAuthCancelledException {
+      state = state.copyWith(clearOAuthProvider: true);
+      return false;
+    } catch (e) {
+      state = state.copyWith(
+        clearOAuthProvider: true,
+        alertMessage: _extractErrorMessage(e),
+        isErrorAlert: true,
+      );
+      return false;
+    }
+  }
+
+  // 2b. SEND SMS OTP FOR OAUTH PHONE COMPLETION
+  Future<bool> sendOAuthPhoneOtp(String mobile) async {
+    final trimmed = mobile.trim();
+    if (trimmed.isEmpty) return false;
+
+    state = state.copyWith(
+      isLoading: true,
+      identifier: trimmed,
+      clearAlert: true,
+    );
+    try {
+      await _api.dio.post(
+        '/auth/oauth/send-phone-otp',
+        data: {'mobile': trimmed},
+      );
+      state = state.copyWith(
+        isLoading: false,
+        oauthOtpSent: true,
+        alertMessage: 'Код подтверждения отправлен по SMS',
+        isErrorAlert: false,
+      );
+      return true;
+    } catch (e) {
+      state = state.copyWith(
+        isLoading: false,
+        alertMessage: _extractErrorMessage(e),
+        isErrorAlert: true,
+      );
+      return false;
+    }
+  }
+
+  // 2c. COMPLETE OAUTH ONBOARDING (PATCH /api/auth/oauth/complete)
+  Future<bool> completeOAuthOnboarding({
+    String? mobile,
+    String? otp,
+    required bool termsAccepted,
+  }) async {
+    state = state.copyWith(isLoading: true, clearAlert: true);
+    try {
+      final res = await _api.dio.patch(
+        '/auth/oauth/complete',
+        data: <String, dynamic>{
+          if (mobile != null && mobile.trim().isNotEmpty)
+            'mobile': mobile.trim(),
+          if (otp != null && otp.trim().isNotEmpty) 'otp': otp.trim(),
+          'termsAccepted': termsAccepted,
+        },
+      );
+
+      final data = res.data is Map
+          ? Map<String, dynamic>.from(res.data as Map)
+          : <String, dynamic>{};
+      final updatedUser = data['user'] is Map
+          ? Map<String, dynamic>.from(data['user'] as Map)
+          : <String, dynamic>{
+              if (mobile != null && mobile.trim().isNotEmpty)
+                'mobile': mobile.trim(),
+              'terms_accepted': termsAccepted,
+              'oauth_completed': true,
+            };
+
+      await _ref.read(authControllerProvider).updateCurrentUser(updatedUser);
+
+      state = state.copyWith(isLoading: false, oauthOtpSent: false);
+      return true; // Onboarding finished -> close modal
+    } catch (e) {
+      state = state.copyWith(
+        isLoading: false,
+        alertMessage: _extractErrorMessage(e),
+        isErrorAlert: true,
+      );
+      return false;
+    }
+  }
+
+  // 3. REGISTER ROUTE
   Future<void> registerUser({
     required String firstName,
     required String lastName,
@@ -133,7 +288,6 @@ class AuthModalNotifier extends StateNotifier<AuthModalState> {
         },
       );
 
-      // On successful registration, backend sends OTP
       state = state.copyWith(
         isLoading: false,
         step: AuthStep.otp,
@@ -142,18 +296,15 @@ class AuthModalNotifier extends StateNotifier<AuthModalState> {
         isErrorAlert: false,
       );
     } catch (e) {
-      final error = e is ApiException
-          ? e
-          : ApiException.fromDioException(e as dynamic);
       state = state.copyWith(
         isLoading: false,
-        alertMessage: error.message,
+        alertMessage: _extractErrorMessage(e),
         isErrorAlert: true,
       );
     }
   }
 
-  // 3. FORGOT PASSWORD ROUTE
+  // 4. FORGOT PASSWORD ROUTE
   Future<void> forgotPassword(String identifier) async {
     state = state.copyWith(
       isLoading: true,
@@ -173,18 +324,43 @@ class AuthModalNotifier extends StateNotifier<AuthModalState> {
         isErrorAlert: false,
       );
     } catch (e) {
-      final error = e is ApiException
-          ? e
-          : ApiException.fromDioException(e as dynamic);
       state = state.copyWith(
         isLoading: false,
-        alertMessage: error.message,
+        alertMessage: _extractErrorMessage(e),
         isErrorAlert: true,
       );
     }
   }
 
-  // 4. VERIFY OTP ROUTE
+  // 5. RESEND OTP ROUTE
+  Future<bool> resendOtp() async {
+    if (state.identifier.isEmpty) return false;
+    state = state.copyWith(isLoading: true, clearAlert: true);
+    try {
+      await _api.dio.post(
+        '/auth/resend-otp',
+        data: {
+          'identifier': state.identifier,
+          'context': state.otpContext.name.toUpperCase(),
+        },
+      );
+      state = state.copyWith(
+        isLoading: false,
+        alertMessage: 'Новый код подтверждения отправлен',
+        isErrorAlert: false,
+      );
+      return true;
+    } catch (e) {
+      state = state.copyWith(
+        isLoading: false,
+        alertMessage: _extractErrorMessage(e),
+        isErrorAlert: true,
+      );
+      return false;
+    }
+  }
+
+  // 6. VERIFY OTP ROUTE
   Future<bool> verifyOtp(String otp) async {
     state = state.copyWith(isLoading: true, clearAlert: true);
     try {
@@ -198,34 +374,29 @@ class AuthModalNotifier extends StateNotifier<AuthModalState> {
       );
 
       if (state.otpContext == OtpContext.reset) {
-        // Reset context doesn't return a token, it just allows password change
         state = state.copyWith(
           isLoading: false,
           verifiedOtp: otp,
           step: AuthStep.resetPassword,
         );
-        return false; // Keep modal open to show reset screen
+        return false;
       } else {
-        // FIXED: Delegate saving the session to the global AuthController!
         await _ref.read(authControllerProvider).saveSession(res.data);
 
         state = state.copyWith(isLoading: false);
-        return true; // Success, close modal
+        return true;
       }
     } catch (e) {
-      final error = e is ApiException
-          ? e
-          : ApiException.fromDioException(e as dynamic);
       state = state.copyWith(
         isLoading: false,
-        alertMessage: error.message,
+        alertMessage: _extractErrorMessage(e),
         isErrorAlert: true,
       );
       return false;
     }
   }
 
-  // 5. RESET PASSWORD ROUTE
+  // 7. RESET PASSWORD ROUTE
   Future<void> resetPassword(String newPassword) async {
     state = state.copyWith(isLoading: true, clearAlert: true);
     try {
@@ -245,12 +416,9 @@ class AuthModalNotifier extends StateNotifier<AuthModalState> {
         isErrorAlert: false,
       );
     } catch (e) {
-      final error = e is ApiException
-          ? e
-          : ApiException.fromDioException(e as dynamic);
       state = state.copyWith(
         isLoading: false,
-        alertMessage: error.message,
+        alertMessage: _extractErrorMessage(e),
         isErrorAlert: true,
       );
     }

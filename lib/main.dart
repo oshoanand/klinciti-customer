@@ -1,13 +1,18 @@
-import 'package:flutter/material.dart';
-import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'dart:developer';
+
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:intl/date_symbol_data_local.dart';
 
 // Core Imports
+import 'core/notifications/notification_service.dart';
 import 'core/router/app_router.dart';
 import 'core/theme/app_theme.dart';
-import 'core/notifications/notification_service.dart';
 import 'core/utils/date_formatter.dart';
 import 'shared/widgets/global_network_wrapper.dart';
 
@@ -15,35 +20,71 @@ import 'shared/widgets/global_network_wrapper.dart';
 import 'features/auth/providers/auth_provider.dart';
 import 'firebase_options.dart';
 
-void main() async {
-  // 1. Ensure Flutter bindings are initialized before calling native code
+Future<void> main() async {
+  // 1. Ensure Flutter bindings are initialized before calling native plugins
   WidgetsFlutterBinding.ensureInitialized();
 
-  // 2. Initialize Firebase with the generated options
-  await Firebase.initializeApp(options: DefaultFirebaseOptions.currentPlatform);
+  // 2. Silence debugPrint in release builds so tokens/PII never reach logcat
+  if (kReleaseMode) {
+    debugPrint = (String? message, {int? wrapWidth}) {};
+  }
 
-  // 3. Register FCM Background Handler IMMEDIATELY after Firebase init
-  // (firebaseMessagingBackgroundHandler is defined in notification_service.dart)
-  FirebaseMessaging.onBackgroundMessage(firebaseMessagingBackgroundHandler);
+  // 3. Global error hooks (prevents silent release failures; ready for Crashlytics/Sentry)
+  FlutterError.onError = (FlutterErrorDetails details) {
+    if (kDebugMode) {
+      FlutterError.presentError(details);
+    }
+  };
+  PlatformDispatcher.instance.onError = (Object error, StackTrace stack) {
+    if (kDebugMode) {
+      log('Unhandled async error', error: error, stackTrace: stack);
+    }
+    return true;
+  };
 
-  // 4. Initialize Date Formatting for Russian Locale (Intl)
-  await DateFormatter.initialize();
+  // 4. Lock orientation to portrait for consistent mobile UX
+  await SystemChrome.setPreferredOrientations(const [
+    DeviceOrientation.portraitUp,
+    DeviceOrientation.portraitDown,
+  ]);
 
-  // 5. Create a top-level Riverpod ProviderContainer
-  // We do this instead of a standard ProviderScope so we can access
-  // asynchronous services BEFORE the UI renders.
+  // 5. Initialize Firebase & Background FCM Handler safely
+  try {
+    await Firebase.initializeApp(
+      options: DefaultFirebaseOptions.currentPlatform,
+    );
+    FirebaseMessaging.onBackgroundMessage(firebaseMessagingBackgroundHandler);
+  } catch (e) {
+    if (kDebugMode) log('⚠️ Firebase initialization error: $e');
+  }
+
+  // 6. Initialize Russian Locale Date Formatting safely
+  try {
+    await initializeDateFormatting('ru_RU', null);
+    await DateFormatter.initialize();
+  } catch (e) {
+    if (kDebugMode) log('⚠️ DateFormatter initialization error: $e');
+  }
+
+  // 7. Create top-level Riverpod ProviderContainer
   final container = ProviderContainer();
 
-  // 6. Pre-load Auth State
-  // This ensures the Bottom Navigation and Profile Drawer instantly know
-  // if the user is logged in, preventing UI flickers.
-  await container.read(authControllerProvider).checkInitialAuth();
+  // 8. Pre-load Auth State safely (never block runApp on storage/network errors)
+  try {
+    await container.read(authControllerProvider).checkInitialAuth();
+  } catch (e) {
+    if (kDebugMode) log('⚠️ Initial auth check error: $e');
+  }
 
-  // 7. Initialize Push Notifications & Local Notification Channels
-  final notificationService = container.read(notificationServiceProvider);
-  await notificationService.initialize();
+  // 9. Initialize Push Notifications & Local Notification Channels safely
+  try {
+    final notificationService = container.read(notificationServiceProvider);
+    await notificationService.initialize();
+  } catch (e) {
+    if (kDebugMode) log('⚠️ NotificationService initialization error: $e');
+  }
 
-  // 8. Run the App
+  // 10. Run the App
   runApp(
     UncontrolledProviderScope(
       container: container,
@@ -57,7 +98,6 @@ class KlincitiCustomerApp extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    // Watch the GoRouter provider to handle all navigation
     final router = ref.watch(routerProvider);
 
     return MaterialApp.router(
@@ -70,12 +110,12 @@ class KlincitiCustomerApp extends ConsumerWidget {
       },
 
       // ==========================================
-      // THEMING
+      // THEMING (Forced Light Mode to match Slate/White UI cards)
       // ==========================================
       theme: AppTheme.lightTheme,
       darkTheme: AppTheme.darkTheme,
-      themeMode:
-          ThemeMode.system, // Automatically switches based on OS settings
+      themeMode: ThemeMode.light,
+
       // ==========================================
       // LOCALIZATION (ru_RU)
       // ==========================================
@@ -84,11 +124,9 @@ class KlincitiCustomerApp extends ConsumerWidget {
         GlobalWidgetsLocalizations.delegate,
         GlobalCupertinoLocalizations.delegate,
       ],
-      supportedLocales: const [
-        Locale('ru', 'RU'), // Primary Russian Locale
-        Locale('en', 'US'), // Fallback English Locale
-      ],
-      locale: const Locale('ru', 'RU'), // Force Russian locale by default
+      supportedLocales: const [Locale('ru', 'RU'), Locale('en', 'US')],
+      locale: const Locale('ru', 'RU'),
+
       // ==========================================
       // ROUTING
       // ==========================================

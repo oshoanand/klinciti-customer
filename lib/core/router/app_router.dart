@@ -1,12 +1,17 @@
+import 'dart:async';
+
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_lucide/flutter_lucide.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../network/api_client.dart';
 import 'route_names.dart';
 
 // --- Auth ---
+import '../../features/auth/presentation/auth_bottom_sheet.dart';
 import '../../features/auth/providers/auth_provider.dart';
 
 // --- Layout ---
@@ -37,24 +42,28 @@ import '../../features/chat/presentation/screens/chat_detail_screen.dart';
 // ==========================================
 // PAYMENT FEATURE
 // ==========================================
-import '../../features/payments/presentation/linked_cards_screen.dart';
+import '../../features/payments/presentation/payment_methods_screen.dart';
 import '../../features/payments/presentation/transactions_screen.dart';
 
 // ==========================================
 // 1. GLOBAL NAVIGATOR KEY
 // ==========================================
-// Required by PushNotificationService to navigate when the app is in the background
+// Required by PushNotificationService and global OAuth/401 handlers
 final GlobalKey<NavigatorState> rootNavigatorKey = GlobalKey<NavigatorState>();
 
 // Route prefixes that require an authenticated customer session
 const List<String> _protectedPrefixes = [
   AppRoutes.jobs,
+  AppRoutes.jobList,
+  AppRoutes.jobCreate,
   AppRoutes.createJob,
   AppRoutes.editJob,
   AppRoutes.chatList,
   AppRoutes.chatDetail,
   AppRoutes.notifications,
   AppRoutes.profileEdit,
+  AppRoutes.paymentMethods,
+  AppRoutes.customerTransactions,
 ];
 
 bool _isProtectedRoute(String location) {
@@ -63,10 +72,58 @@ bool _isProtectedRoute(String location) {
   );
 }
 
+/// Triggers GoRouter redirect re-evaluation whenever auth state changes
+/// without recreating the GoRouter instance.
+class _RouterRefreshNotifier extends ChangeNotifier {
+  late final ProviderSubscription<bool> _authSubscription;
+
+  _RouterRefreshNotifier(Ref ref) {
+    _authSubscription = ref.listen<bool>(isAuthenticatedProvider, (_, __) {
+      notifyListeners();
+    });
+  }
+
+  @override
+  void dispose() {
+    _authSubscription.close();
+    super.dispose();
+  }
+}
+
 final routerProvider = Provider<GoRouter>((ref) {
-  return GoRouter(
+  final refreshNotifier = _RouterRefreshNotifier(ref);
+  bool hasSeenOnboardingCache = false;
+  bool isOAuthSheetOpen = false;
+
+  // Bind global 401 & 403 OAuth callbacks without mutating providers mid-build
+  Future.microtask(() {
+    ref.read(onUnauthorizedProvider.notifier).state = () {
+      // Clears Riverpod auth state & disconnects sockets -> refreshNotifier redirects to /home
+      unawaited(ref.read(authControllerProvider).clearSession());
+    };
+
+    ref.read(onOAuthOnboardingRequiredProvider.notifier).state = () {
+      unawaited(
+        ref.read(authControllerProvider).updateCurrentUser({
+          'oauth_completed': false,
+        }),
+      );
+
+      if (isOAuthSheetOpen) return;
+      final navContext = rootNavigatorKey.currentContext;
+      if (navContext == null || !navContext.mounted) return;
+
+      isOAuthSheetOpen = true;
+      showOAuthCompletionSheet(navContext).whenComplete(() {
+        isOAuthSheetOpen = false;
+      });
+    };
+  });
+
+  final router = GoRouter(
     navigatorKey: rootNavigatorKey,
     initialLocation: AppRoutes.home,
+    refreshListenable: refreshNotifier,
 
     // ==========================================
     // 2. GLOBAL REDIRECT LOGIC
@@ -74,20 +131,22 @@ final routerProvider = Provider<GoRouter>((ref) {
     redirect: (context, state) async {
       final location = state.matchedLocation;
 
-      // 1. Force Onboarding for first-time users
-      final prefs = await SharedPreferences.getInstance();
-      final hasSeenOnboarding = prefs.getBool('has_seen_onboarding') ?? false;
+      // 1. Force Onboarding for first-time users (cached in memory once true)
+      if (!hasSeenOnboardingCache) {
+        final prefs = await SharedPreferences.getInstance();
+        hasSeenOnboardingCache = prefs.getBool('has_seen_onboarding') ?? false;
+      }
 
-      if (!hasSeenOnboarding && location != AppRoutes.onboarding) {
+      if (!hasSeenOnboardingCache && location != AppRoutes.onboarding) {
         return AppRoutes.onboarding;
       }
 
       // Prevent returning to onboarding once completed
-      if (hasSeenOnboarding && location == AppRoutes.onboarding) {
+      if (hasSeenOnboardingCache && location == AppRoutes.onboarding) {
         return AppRoutes.home;
       }
 
-      // 2. Guard protected routes against unauthenticated deep links / push taps
+      // 2. Guard protected routes against unauthenticated deep links / push taps / 401 expiry
       final isAuthenticated = ref.read(isAuthenticatedProvider);
       if (!isAuthenticated && _isProtectedRoute(location)) {
         return AppRoutes.home;
@@ -140,7 +199,9 @@ final routerProvider = Provider<GoRouter>((ref) {
               ),
               const SizedBox(height: 8),
               Text(
-                state.uri.toString(),
+                kDebugMode
+                    ? state.uri.toString()
+                    : 'Запрошенная страница недоступна или устарела.',
                 textAlign: TextAlign.center,
                 style: const TextStyle(color: Color(0xFF64748B), fontSize: 13),
               ),
@@ -173,8 +234,12 @@ final routerProvider = Provider<GoRouter>((ref) {
       GoRoute(
         path: AppRoutes.onboarding,
         parentNavigatorKey: rootNavigatorKey,
-        builder: (context, state) =>
-            OnboardingScreen(onFinish: () => context.go(AppRoutes.home)),
+        builder: (context, state) => OnboardingScreen(
+          onFinish: () {
+            hasSeenOnboardingCache = true;
+            context.go(AppRoutes.home);
+          },
+        ),
       ),
 
       // --- Customer Job Management Flow ---
@@ -195,7 +260,7 @@ final routerProvider = Provider<GoRouter>((ref) {
         path: AppRoutes.jobDetailPattern,
         parentNavigatorKey: rootNavigatorKey,
         builder: (context, state) {
-          final jobId = state.pathParameters['jobId']!;
+          final jobId = state.pathParameters['jobId'] ?? '';
           return JobDetailScreen(jobId: jobId);
         },
       ),
@@ -203,7 +268,7 @@ final routerProvider = Provider<GoRouter>((ref) {
         path: AppRoutes.jobEditPattern,
         parentNavigatorKey: rootNavigatorKey,
         builder: (context, state) {
-          final jobId = state.pathParameters['jobId']!;
+          final jobId = state.pathParameters['jobId'] ?? '';
           return JobEditScreen(jobId: jobId);
         },
       ),
@@ -229,8 +294,7 @@ final routerProvider = Provider<GoRouter>((ref) {
       GoRoute(
         path: AppRoutes.paymentMethods,
         parentNavigatorKey: rootNavigatorKey,
-        builder: (context, state) =>
-            const LinkedCardsScreen(isWorkerPayoutMode: false),
+        builder: (context, state) => const PaymentMethodsScreen(),
       ),
       GoRoute(
         path: AppRoutes.customerTransactions,
@@ -244,8 +308,8 @@ final routerProvider = Provider<GoRouter>((ref) {
         path: AppRoutes.chatDetailPattern,
         parentNavigatorKey: rootNavigatorKey,
         builder: (context, state) {
-          final sessionId = state.pathParameters['sessionId']!;
-          final partnerId = state.pathParameters['partnerId']!;
+          final sessionId = state.pathParameters['sessionId'] ?? '';
+          final partnerId = state.pathParameters['partnerId'] ?? '';
 
           // Safely extract optional UI fallbacks passed via context.push(..., extra: {...})
           final extra = state.extra is Map
@@ -326,4 +390,11 @@ final routerProvider = Provider<GoRouter>((ref) {
       ),
     ],
   );
+
+  ref.onDispose(() {
+    router.dispose();
+    refreshNotifier.dispose();
+  });
+
+  return router;
 });

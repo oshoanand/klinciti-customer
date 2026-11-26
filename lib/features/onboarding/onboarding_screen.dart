@@ -251,25 +251,25 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                     mainAxisAlignment: MainAxisAlignment.end,
                     children: [
                       // Glassmorphism Icon Container
-                      ClipRRect(
-                        borderRadius: BorderRadius.circular(100),
-                        child: BackdropFilter(
-                          filter: ImageFilter.blur(sigmaX: 10, sigmaY: 10),
-                          child: Container(
-                            width: 140,
-                            height: 140,
-                            decoration: BoxDecoration(
-                              color: Colors.white.withOpacity(0.15),
-                              shape: BoxShape.circle,
-                              border: Border.all(
-                                color: Colors.white.withOpacity(0.3),
-                                width: 1.5,
-                              ),
-                            ),
-                            child: Icon(icon, size: 70, color: Colors.white),
-                          ),
-                        ),
-                      ),
+                      // ClipRRect(
+                      //   borderRadius: BorderRadius.circular(100),
+                      //   child: BackdropFilter(
+                      //     filter: ImageFilter.blur(sigmaX: 10, sigmaY: 10),
+                      //     child: Container(
+                      //       width: 140,
+                      //       height: 140,
+                      //       decoration: BoxDecoration(
+                      //         color: Colors.white.withOpacity(0.15),
+                      //         shape: BoxShape.circle,
+                      //         border: Border.all(
+                      //           color: Colors.white.withOpacity(0.3),
+                      //           width: 1.5,
+                      //         ),
+                      //       ),
+                      //       child: Icon(icon, size: 70, color: Colors.white),
+                      //     ),
+                      //   ),
+                      // ),
                       const SizedBox(height: 48),
 
                       // Typography

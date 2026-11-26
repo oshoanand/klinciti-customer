@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:developer';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -17,6 +18,13 @@ import '../../../core/socket/socket_service.dart';
 final isAuthenticatedProvider = StateProvider<bool>((ref) => false);
 final currentUserProvider = StateProvider<Map<String, dynamic>?>((ref) => null);
 
+/// True when an OAuth user still needs to verify a phone number or accept terms.
+final requiresOAuthOnboardingProvider = Provider<bool>((ref) {
+  final user = ref.watch(currentUserProvider);
+  if (user == null) return false;
+  return user['oauth_completed'] == false;
+});
+
 // ==========================================
 // 2. AUTH CONTROLLER PROVIDER
 // ==========================================
@@ -28,14 +36,20 @@ final authControllerProvider = Provider<AuthController>((ref) {
 // 3. AUTH CONTROLLER IMPLEMENTATION
 // ==========================================
 class AuthController {
-  static const String _jwtKey = 'jwt_token';
-  static const String _userIdKey = 'user_id';
-  static const String _userDataKey = 'user_data';
+  static const String _jwtKey = StorageKeys.jwtToken;
+  static const String _userIdKey = StorageKeys.userId;
+  static const String _userDataKey = StorageKeys.userData;
 
   final ApiClient _api;
   final Ref _ref;
 
   AuthController(this._api, this._ref);
+
+  void _debugLog(String message) {
+    if (kDebugMode) {
+      log(message, name: 'AuthController');
+    }
+  }
 
   Future<void> checkInitialAuth() async {
     try {
@@ -64,13 +78,12 @@ class AuthController {
         _ref.read(currentUserProvider.notifier).state = userData;
         _ref.read(isAuthenticatedProvider.notifier).state = true;
 
-        // Run FCM & Socket initialization in the background so cold start isn't blocked
         unawaited(_initRealtimeServices(userId));
       } else {
         await clearSession();
       }
     } catch (e) {
-      log('⚠️ Initial auth check failed, clearing corrupt session: $e');
+      _debugLog('⚠️ Initial auth check failed, clearing corrupt session: $e');
       await clearSession();
     }
   }
@@ -87,6 +100,29 @@ class AuthController {
       }
 
       await saveSession(Map<String, dynamic>.from(response.data as Map));
+    } catch (e) {
+      if (e is ApiException) rethrow;
+      throw ApiException.fromDioException(e);
+    }
+  }
+
+  /// Exchanges a provider OAuth code with Fastify and establishes the session.
+  /// Returns true if the backend flagged `requiresOnboarding`.
+  Future<bool> exchangeOAuth(Map<String, dynamic> exchangePayload) async {
+    try {
+      final response = await _api.dio.post(
+        '/auth/oauth/exchange',
+        data: exchangePayload,
+      );
+
+      if (response.data is! Map) {
+        throw ApiException('Некорректный ответ сервера при OAuth-входе');
+      }
+
+      final data = Map<String, dynamic>.from(response.data as Map);
+      await saveSession(data);
+
+      return data['requiresOnboarding'] == true;
     } catch (e) {
       if (e is ApiException) rethrow;
       throw ApiException.fromDioException(e);
@@ -112,7 +148,6 @@ class AuthController {
       throw ApiException('Сервер не вернул токен или ID пользователя');
     }
 
-    // 1. Persist session to secure storage
     await Future.wait([
       _api.storage.write(key: _jwtKey, value: token),
       _api.storage.write(key: _userIdKey, value: userId),
@@ -120,13 +155,11 @@ class AuthController {
         _api.storage.write(key: _userDataKey, value: jsonEncode(userObject)),
     ]);
 
-    // 2. Update Riverpod auth state
     if (userObject != null) {
       _ref.read(currentUserProvider.notifier).state = userObject;
     }
     _ref.read(isAuthenticatedProvider.notifier).state = true;
 
-    // 3. Register FCM token & open Socket.io connection independently
     unawaited(_initRealtimeServices(userId));
   }
 
@@ -141,19 +174,17 @@ class AuthController {
 
   Future<void> logout(BuildContext context) async {
     try {
-      // Unregister THIS device's FCM token while JWT is still present in storage
       final currentUser = _ref.read(currentUserProvider);
       final notifService = _ref.read(notificationServiceProvider);
 
       await notifService.unregisterTokenOnLogout();
 
-      // Clean up any legacy client-side topic subscriptions on older installs
       final mobile = currentUser?['mobile']?.toString();
       if (mobile != null && mobile.isNotEmpty) {
         await notifService.unsubscribeFromTopics(mobile);
       }
     } catch (e) {
-      log('⚠️ FCM logout cleanup error (ignored): $e');
+      _debugLog('⚠️ FCM logout cleanup error (ignored): $e');
     } finally {
       await clearSession();
 
@@ -163,7 +194,6 @@ class AuthController {
     }
   }
 
-  /// Context-free local teardown (usable from 401 interceptors and corrupt-storage recovery).
   Future<void> clearSession() async {
     _ref.read(socketServiceProvider).disconnect();
 
@@ -177,18 +207,16 @@ class AuthController {
     _ref.read(currentUserProvider.notifier).state = null;
   }
 
-  /// Runs FCM token registration and Socket.io connection in parallel with
-  /// isolated error handling so a failure in one never blocks the other.
   Future<void> _initRealtimeServices(String userId) async {
     await Future.wait([
       _ref
           .read(notificationServiceProvider)
           .registerTokenAfterLogin()
           .catchError((Object e) {
-            log('⚠️ FCM token registration skipped: $e');
+            _debugLog('⚠️ FCM token registration skipped: $e');
           }),
       _ref.read(socketServiceProvider).connect(userId).catchError((Object e) {
-        log('⚠️ Socket connection skipped: $e');
+        _debugLog('⚠️ Socket connection skipped: $e');
       }),
     ]);
   }

@@ -13,6 +13,59 @@ class PaymentRepository {
 
   PaymentRepository(this._api);
 
+  /// Fetches customer default payment method ('CARD' | 'CASH') + active linked cards
+  /// GET /api/payments/customer/preferences
+  Future<CustomerPaymentPreferences> fetchCustomerPaymentPreferences() async {
+    try {
+      final response = await _api.dio.get('/payments/customer/preferences');
+      final body = response.data is Map
+          ? JsonMap.from(response.data as Map)
+          : <String, dynamic>{};
+      return CustomerPaymentPreferences.fromJson(body);
+    } catch (e) {
+      if (e is ApiException) rethrow;
+      throw ApiException.fromDioException(e);
+    }
+  }
+
+  /// Updates customer default payment method ('CARD' | 'CASH') and optionally default card
+  /// PATCH /api/payments/customer/preferences
+  Future<void> updateCustomerPaymentPreferences({
+    required String defaultPaymentMethod,
+    String? savedCardId,
+  }) async {
+    try {
+      final normalized = defaultPaymentMethod.trim().toUpperCase() == 'CASH'
+          ? 'CASH'
+          : 'CARD';
+      await _api.dio.patch(
+        '/payments/customer/preferences',
+        data: {
+          'defaultPaymentMethod': normalized,
+          if (savedCardId != null && savedCardId.trim().isNotEmpty)
+            'savedCardId': savedCardId.trim(),
+        },
+      );
+    } catch (e) {
+      if (e is ApiException) rethrow;
+      throw ApiException.fromDioException(e);
+    }
+  }
+
+  /// Selects CASH for a completed job at post-completion checkout
+  /// POST /api/jobs/:jobId/select-cash-payment
+  Future<void> selectCashForJob(String jobId) async {
+    try {
+      await _api.dio.post(
+        '/jobs/$jobId/select-cash-payment',
+        data: const <String, dynamic>{},
+      );
+    } catch (e) {
+      if (e is ApiException) rethrow;
+      throw ApiException.fromDioException(e);
+    }
+  }
+
   /// Syncs with T-Bank (EACQ for Customer, E2C for Worker) and returns active cards
   /// GET /api/payments/cards
   Future<List<LinkedCardModel>> fetchLinkedCards() async {
@@ -28,6 +81,7 @@ class PaymentRepository {
           .map((e) => LinkedCardModel.fromJson(JsonMap.from(e)))
           .toList();
     } catch (e) {
+      if (e is ApiException) rethrow;
       throw ApiException.fromDioException(e);
     }
   }
@@ -57,7 +111,6 @@ class PaymentRepository {
 
   /// Sets a linked card as the default payment or payout card
   /// PATCH /api/payments/cards/:cardId/default
-
   Future<void> setDefaultCard(String cardId) async {
     try {
       await _api.dio.patch(
@@ -65,6 +118,7 @@ class PaymentRepository {
         data: const <String, dynamic>{},
       );
     } catch (e) {
+      if (e is ApiException) rethrow;
       throw ApiException.fromDioException(e);
     }
   }
@@ -75,6 +129,7 @@ class PaymentRepository {
     try {
       await _api.dio.delete('/payments/cards/$cardId');
     } catch (e) {
+      if (e is ApiException) rethrow;
       throw ApiException.fromDioException(e);
     }
   }
@@ -109,6 +164,7 @@ class PaymentRepository {
           : <String, dynamic>{};
       return B2BInvoiceResult.fromJson(body);
     } catch (e) {
+      if (e is ApiException) rethrow;
       throw ApiException.fromDioException(e);
     }
   }
@@ -156,6 +212,7 @@ class PaymentRepository {
         isLoadingMore: false,
       );
     } catch (e) {
+      if (e is ApiException) rethrow;
       throw ApiException.fromDioException(e);
     }
   }

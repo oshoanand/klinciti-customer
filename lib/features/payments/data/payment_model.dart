@@ -39,6 +39,22 @@ class LinkedCardModel {
     return cardMask;
   }
 
+  /// Compact masked label (e.g. '•••• 0777')
+  String get shortMask {
+    final digits = cardMask.replaceAll(RegExp(r'\D'), '');
+    return digits.length >= 4
+        ? '•••• ${digits.substring(digits.length - 4)}'
+        : cardMask;
+  }
+
+  /// Full display label (e.g. 'MIR •••• 0777')
+  String get displayLabel {
+    final brand = (cardType != null && cardType!.trim().isNotEmpty)
+        ? cardType!.trim().toUpperCase()
+        : 'Карта';
+    return '$brand $shortMask';
+  }
+
   factory LinkedCardModel.fromJson(JsonMap json) {
     return LinkedCardModel(
       id: (json['id'] ?? '').toString(),
@@ -51,6 +67,43 @@ class LinkedCardModel {
       expDate: (json['exp_date'] ?? json['expDate'])?.toString(),
       isDefault: json['is_default'] == true || json['isDefault'] == true,
       isActive: json['is_active'] != false && json['isActive'] != false,
+    );
+  }
+}
+
+class CustomerPaymentPreferences {
+  final String defaultPaymentMethod; // 'CARD' | 'CASH'
+  final List<LinkedCardModel> savedCards;
+
+  const CustomerPaymentPreferences({
+    required this.defaultPaymentMethod,
+    required this.savedCards,
+  });
+
+  LinkedCardModel? get defaultCard {
+    if (savedCards.isEmpty) return null;
+    return savedCards.firstWhere(
+      (c) => c.isDefault,
+      orElse: () => savedCards.first,
+    );
+  }
+
+  factory CustomerPaymentPreferences.fromJson(JsonMap raw) {
+    final json = raw['data'] is Map ? JsonMap.from(raw['data'] as Map) : raw;
+    final rawCards =
+        (json['savedCards'] ?? json['saved_cards']) as List? ?? const [];
+
+    return CustomerPaymentPreferences(
+      defaultPaymentMethod:
+          (json['defaultPaymentMethod'] ??
+                  json['default_payment_method'] ??
+                  'CARD')
+              .toString()
+              .toUpperCase(),
+      savedCards: rawCards
+          .whereType()
+          .map((e) => LinkedCardModel.fromJson(JsonMap.from(e)))
+          .toList(),
     );
   }
 }
@@ -69,7 +122,14 @@ class CardLinkInitResult {
   factory CardLinkInitResult.fromJson(JsonMap raw) {
     final json = raw['data'] is Map ? JsonMap.from(raw['data'] as Map) : raw;
     return CardLinkInitResult(
-      paymentUrl: (json['paymentUrl'] ?? '').toString(),
+      paymentUrl:
+          (json['paymentUrl'] ??
+                  json['PaymentURL'] ??
+                  json['payment_url'] ??
+                  json['url'] ??
+                  '')
+              .toString()
+              .trim(),
       requestKey: (json['requestKey'] ?? '').toString(),
       customerKey: (json['customerKey'] ?? '').toString(),
     );

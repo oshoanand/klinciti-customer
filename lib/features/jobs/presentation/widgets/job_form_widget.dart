@@ -81,7 +81,6 @@ class _JobFormWidgetState extends ConsumerState<JobFormWidget> {
   void initState() {
     super.initState();
     final initial = widget.initialValues;
-    // Clone values so the widget never mutates caller-owned references
     _formData = JobFormValues(
       categoryId: initial?.categoryId ?? widget.initialCategory ?? '',
       subcategoryIds: List<String>.from(initial?.subcategoryIds ?? const []),
@@ -381,7 +380,6 @@ class _JobFormWidgetState extends ConsumerState<JobFormWidget> {
                                           newVal != _formData.categoryId) {
                                         setState(() {
                                           _formData.categoryId = newVal;
-                                          // Reset subcategories when parent category changes
                                           _formData.subcategoryIds.clear();
                                         });
                                       }
@@ -717,6 +715,11 @@ class _JobFormWidgetState extends ConsumerState<JobFormWidget> {
                         final trimmed = v?.trim() ?? '';
                         _formData.budget = trimmed.isEmpty ? null : trimmed;
                       },
+                    ),
+                    const SizedBox(height: 10),
+                    const Text(
+                      'Оплата производится после выполнения работы — картой или наличными.',
+                      style: TextStyle(fontSize: 12, color: Color(0xFF64748B)),
                     ),
                   ],
                 ),
