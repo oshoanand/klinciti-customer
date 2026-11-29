@@ -1,20 +1,33 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../auth/providers/auth_provider.dart';
 import '../data/job_model.dart';
 import '../data/job_repository.dart';
 
 export '../data/job_model.dart';
 
 // ==========================================
-// 1. READ PROVIDERS
+// 1. READ PROVIDERS (AUTH & SESSION SCOPED)
 // ==========================================
 
 /// Aggregated customer job counts per status
 final customerJobStatsProvider = FutureProvider.autoDispose<CustomerJobStats>((
   ref,
 ) {
+  final isAuthenticated = ref.watch(isAuthenticatedProvider);
+  final userId = ref.watch(
+    currentUserProvider.select((u) => u?['id']?.toString().trim()),
+  );
+  ref.watch(authSessionEpochProvider);
+
+  // Avoid firing unauthenticated 401 requests while GoRouter redirects on logout
+  if (!isAuthenticated || userId == null || userId.isEmpty) {
+    return Completer<CustomerJobStats>().future;
+  }
+
   return ref.watch(jobRepositoryProvider).fetchJobStats();
 });
 
@@ -28,26 +41,70 @@ class CustomerJobsListNotifier
     extends AutoDisposeFamilyAsyncNotifier<PaginatedJobsState, String> {
   static const int _pageSize = 20;
 
+  int _generation = 0;
+  String? _activeUserId;
+
   @override
-  Future<PaginatedJobsState> build(String arg) {
-    return ref
-        .read(jobRepositoryProvider)
-        .fetchJobsByStatus(status: arg, page: 1, limit: _pageSize);
+  Future<PaginatedJobsState> build(String arg) async {
+    final gen = ++_generation;
+
+    final isAuthenticated = ref.watch(isAuthenticatedProvider);
+    final userId = ref.watch(
+      currentUserProvider.select((u) => u?['id']?.toString().trim()),
+    );
+    ref.watch(authSessionEpochProvider);
+
+    ref.onDispose(() {
+      _generation++;
+    });
+
+    if (!isAuthenticated || userId == null || userId.isEmpty) {
+      _activeUserId = null;
+      return Completer<PaginatedJobsState>().future;
+    }
+
+    _activeUserId = userId;
+    final repo = ref.watch(jobRepositoryProvider);
+    final result = await repo.fetchJobsByStatus(
+      status: arg,
+      page: 1,
+      limit: _pageSize,
+    );
+
+    if (gen != _generation) {
+      return Completer<PaginatedJobsState>().future;
+    }
+    return result;
   }
 
-  Future<void> refresh() async {
-    state = const AsyncValue.loading();
-    state = await AsyncValue.guard(
+  Future<void> refresh({bool showLoading = true}) async {
+    if (_activeUserId == null || _activeUserId!.isEmpty) return;
+
+    final gen = _generation;
+    if (showLoading) {
+      state = const AsyncValue.loading();
+    }
+
+    final nextState = await AsyncValue.guard(
       () => ref
           .read(jobRepositoryProvider)
           .fetchJobsByStatus(status: arg, page: 1, limit: _pageSize),
     );
+
+    if (gen != _generation) return;
+    state = nextState;
   }
 
   Future<void> loadMore() async {
     final current = state.valueOrNull;
-    if (current == null || !current.hasMore || current.isLoadingMore) return;
+    if (current == null ||
+        !current.hasMore ||
+        current.isLoadingMore ||
+        _activeUserId == null) {
+      return;
+    }
 
+    final gen = _generation;
     state = AsyncValue.data(current.copyWith(isLoadingMore: true));
 
     try {
@@ -56,15 +113,17 @@ class CustomerJobsListNotifier
           .read(jobRepositoryProvider)
           .fetchJobsByStatus(status: arg, page: nextPage, limit: _pageSize);
 
-      // Deduplicate by job ID when appending pages
-      final existingIds = current.items.map((j) => j.id).toSet();
+      if (gen != _generation) return;
+
+      final latest = state.valueOrNull ?? current;
+      final existingIds = latest.items.map((j) => j.id).toSet();
       final uniqueNew = nextResult.items
           .where((j) => !existingIds.contains(j.id))
           .toList();
 
       state = AsyncValue.data(
-        current.copyWith(
-          items: [...current.items, ...uniqueNew],
+        latest.copyWith(
+          items: [...latest.items, ...uniqueNew],
           page: nextPage,
           total: nextResult.total,
           hasMore: nextResult.hasMore,
@@ -72,7 +131,9 @@ class CustomerJobsListNotifier
         ),
       );
     } catch (_) {
-      state = AsyncValue.data(current.copyWith(isLoadingMore: false));
+      if (gen != _generation) return;
+      final latest = state.valueOrNull ?? current;
+      state = AsyncValue.data(latest.copyWith(isLoadingMore: false));
     }
   }
 }
@@ -80,15 +141,26 @@ class CustomerJobsListNotifier
 /// Full details of a single job
 final customerJobDetailProvider = FutureProvider.family
     .autoDispose<CustomerJobModel, String>((ref, jobId) {
+      final isAuthenticated = ref.watch(isAuthenticatedProvider);
+      final userId = ref.watch(
+        currentUserProvider.select((u) => u?['id']?.toString().trim()),
+      );
+      ref.watch(authSessionEpochProvider);
+
+      if (!isAuthenticated || userId == null || userId.isEmpty) {
+        return Completer<CustomerJobModel>().future;
+      }
+
       return ref.watch(jobRepositoryProvider).fetchJobDetail(jobId);
     });
 
 // ==========================================
-// 2. MUTATION NOTIFIER (Cancel, Dispute, Safe Deal Payment)
+// 2. MUTATION NOTIFIER (Create, Edit, Cancel, Dispute, Safe Deal Payment)
 // ==========================================
 
 final customerJobMutationProvider =
     StateNotifierProvider.autoDispose<CustomerJobMutationNotifier, bool>((ref) {
+      ref.watch(authSessionEpochProvider);
       return CustomerJobMutationNotifier(ref);
     });
 
@@ -97,9 +169,13 @@ class CustomerJobMutationNotifier extends StateNotifier<bool> {
 
   CustomerJobMutationNotifier(this._ref) : super(false);
 
-  void _invalidateJobProviders(String jobId) {
+  void _invalidateJobProviders([String? jobId]) {
+    if (!mounted) return;
+
     _ref.invalidate(customerJobStatsProvider);
-    _ref.invalidate(customerJobDetailProvider(jobId));
+    if (jobId != null && jobId.isNotEmpty) {
+      _ref.invalidate(customerJobDetailProvider(jobId));
+    }
 
     for (final status in const [
       'ALL',
@@ -111,12 +187,17 @@ class CustomerJobMutationNotifier extends StateNotifier<bool> {
       'COMPLETED',
       'DISPUTED',
       'CANCELLED',
+      'REFUSED',
     ]) {
       _ref.invalidate(customerJobsListProvider(status));
     }
   }
 
   Future<String> cancelJob(String jobId) async {
+    if (state) {
+      throw StateError('Операция уже выполняется');
+    }
+
     state = true;
     try {
       final message = await _ref.read(jobRepositoryProvider).cancelJob(jobId);
@@ -131,6 +212,10 @@ class CustomerJobMutationNotifier extends StateNotifier<bool> {
     required String jobId,
     required String reason,
   }) async {
+    if (state) {
+      throw StateError('Операция уже выполняется');
+    }
+
     state = true;
     try {
       final message = await _ref
@@ -176,13 +261,14 @@ class CustomerJobMutationNotifier extends StateNotifier<bool> {
                 ? null
                 : cleanBudget,
             city: (cleanCity == null || cleanCity.isEmpty) ? null : cleanCity,
-
             localPhotos: localPhotos,
           );
 
-      _ref.invalidate(customerJobStatsProvider);
-      _ref.invalidate(customerJobsListProvider('PENDING'));
-      _ref.invalidate(customerJobsListProvider('ALL'));
+      if (mounted) {
+        _ref.invalidate(customerJobStatsProvider);
+        _ref.invalidate(customerJobsListProvider('PENDING'));
+        _ref.invalidate(customerJobsListProvider('ALL'));
+      }
 
       return created;
     } finally {
@@ -226,16 +312,16 @@ class CustomerJobMutationNotifier extends StateNotifier<bool> {
                 ? null
                 : cleanBudget,
             city: (cleanCity == null || cleanCity.isEmpty) ? null : cleanCity,
-
             existingPhotos: existingPhotos,
             newPhotos: newPhotos,
           );
 
-      _ref.invalidate(customerJobStatsProvider);
-      _ref.invalidate(customerJobsListProvider('PENDING'));
-      _ref.invalidate(customerJobsListProvider('ALL'));
-      // If you have a single-job detail provider, also invalidate it here:
-      _ref.invalidate(customerJobDetailProvider(jobId));
+      if (mounted) {
+        _ref.invalidate(customerJobStatsProvider);
+        _ref.invalidate(customerJobsListProvider('PENDING'));
+        _ref.invalidate(customerJobsListProvider('ALL'));
+        _ref.invalidate(customerJobDetailProvider(jobId));
+      }
 
       return updated;
     } finally {
@@ -248,6 +334,10 @@ class CustomerJobMutationNotifier extends StateNotifier<bool> {
     String jobId, {
     String? savedCardId,
   }) async {
+    if (state) {
+      throw StateError('Оплата уже инициируется');
+    }
+
     state = true;
     try {
       return await _ref
