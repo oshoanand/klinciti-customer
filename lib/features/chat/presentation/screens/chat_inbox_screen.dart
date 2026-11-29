@@ -228,8 +228,12 @@ class ChatInboxScreen extends ConsumerWidget {
                         ? const Color(0xFF3B82F6).withValues(alpha: 0.12)
                         : const Color(0xFF0F172A).withValues(alpha: 0.06),
                     backgroundImage: hasAvatar
-                        ? NetworkImage(session.partnerAvatar!)
+                        ? ResizeImage(
+                            NetworkImage(session.partnerAvatar!),
+                            width: 120,
+                          )
                         : null,
+                    onBackgroundImageError: hasAvatar ? (_, __) {} : null,
                     child: !hasAvatar
                         ? Icon(
                             isAdmin
@@ -521,6 +525,3 @@ class ChatInboxScreen extends ConsumerWidget {
     }
   }
 }
- 
-
- 

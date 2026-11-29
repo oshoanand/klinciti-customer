@@ -38,7 +38,12 @@ class AuthBottomSheet extends ConsumerStatefulWidget {
 }
 
 class _AuthBottomSheetState extends ConsumerState<AuthBottomSheet> {
-  final _formKey = GlobalKey<FormState>();
+  // Separate GlobalKeys prevent AnimatedSwitcher duplicate GlobalKey crashes
+  final _loginFormKey = GlobalKey<FormState>();
+  final _registerFormKey = GlobalKey<FormState>();
+  final _activateRoleFormKey = GlobalKey<FormState>();
+  final _forgotFormKey = GlobalKey<FormState>();
+  final _resetFormKey = GlobalKey<FormState>();
 
   // Controllers
   final _identifierCtrl = TextEditingController();
@@ -49,6 +54,7 @@ class _AuthBottomSheetState extends ConsumerState<AuthBottomSheet> {
 
   bool _termsAccepted = false;
   bool _termsError = false;
+  bool _obscurePassword = true;
 
   @override
   void initState() {
@@ -80,6 +86,13 @@ class _AuthBottomSheetState extends ConsumerState<AuthBottomSheet> {
     return null;
   }
 
+  String? _validateName(String? val, String fieldLabel) {
+    if (val == null || val.trim().length < 2) {
+      return '$fieldLabel (мин. 2 символа)';
+    }
+    return null;
+  }
+
   @override
   void dispose() {
     _identifierCtrl.dispose();
@@ -90,8 +103,29 @@ class _AuthBottomSheetState extends ConsumerState<AuthBottomSheet> {
     super.dispose();
   }
 
+  GlobalKey<FormState>? _activeFormKey(AuthStep step) {
+    switch (step) {
+      case AuthStep.login:
+        return _loginFormKey;
+      case AuthStep.register:
+        return _registerFormKey;
+      case AuthStep.activateRole:
+        return _activateRoleFormKey;
+      case AuthStep.forgotPassword:
+        return _forgotFormKey;
+      case AuthStep.resetPassword:
+        return _resetFormKey;
+      case AuthStep.otp:
+      case AuthStep.completeOAuth:
+        return null;
+    }
+  }
+
   Future<void> _submit(AuthModalState state) async {
-    if (!(_formKey.currentState?.validate() ?? false)) return;
+    final activeKey = _activeFormKey(state.step);
+    if (activeKey != null && !(activeKey.currentState?.validate() ?? false)) {
+      return;
+    }
 
     final notifier = ref.read(authModalProvider.notifier);
     bool shouldClose = false;
@@ -111,6 +145,15 @@ class _AuthBottomSheetState extends ConsumerState<AuthBottomSheet> {
         lastName: _lastNameCtrl.text.trim(),
         identifier: _identifierCtrl.text.trim(),
         password: _passwordCtrl.text,
+      );
+    } else if (state.step == AuthStep.activateRole) {
+      if (!_termsAccepted) {
+        setState(() => _termsError = true);
+        return;
+      }
+      await notifier.activateCustomerProfile(
+        firstName: _firstNameCtrl.text.trim(),
+        lastName: _lastNameCtrl.text.trim(),
       );
     } else if (state.step == AuthStep.forgotPassword) {
       await notifier.forgotPassword(_identifierCtrl.text.trim());
@@ -138,7 +181,8 @@ class _AuthBottomSheetState extends ConsumerState<AuthBottomSheet> {
   Widget build(BuildContext context) {
     final state = ref.watch(authModalProvider);
     final notifier = ref.read(authModalProvider.notifier);
-    final bottomInset = MediaQuery.of(context).viewInsets.bottom;
+    final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
+    final bottomPadding = MediaQuery.paddingOf(context).bottom;
 
     return Container(
       margin: EdgeInsets.only(bottom: bottomInset, top: 40),
@@ -161,9 +205,9 @@ class _AuthBottomSheetState extends ConsumerState<AuthBottomSheet> {
           ),
           Flexible(
             child: SingleChildScrollView(
-              padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 8),
+              padding: EdgeInsets.fromLTRB(24, 8, 24, bottomPadding + 8),
               child: AnimatedSwitcher(
-                duration: const Duration(milliseconds: 300),
+                duration: const Duration(milliseconds: 280),
                 transitionBuilder: (Widget child, Animation<double> animation) {
                   return SlideTransition(
                     position: Tween<Offset>(
@@ -194,6 +238,11 @@ class _AuthBottomSheetState extends ConsumerState<AuthBottomSheet> {
           key: const ValueKey(AuthStep.register),
           child: _buildRegisterForm(state, notifier),
         );
+      case AuthStep.activateRole:
+        return KeyedSubtree(
+          key: const ValueKey(AuthStep.activateRole),
+          child: _buildActivateRoleForm(state, notifier),
+        );
       case AuthStep.forgotPassword:
         return KeyedSubtree(
           key: const ValueKey(AuthStep.forgotPassword),
@@ -205,7 +254,7 @@ class _AuthBottomSheetState extends ConsumerState<AuthBottomSheet> {
           state: state,
           notifier: notifier,
           onClose: () => Navigator.pop(context),
-          alertWidget: _buildAlert(state),
+          alertWidget: _buildAlert(state, notifier),
         );
       case AuthStep.resetPassword:
         return KeyedSubtree(
@@ -217,7 +266,7 @@ class _AuthBottomSheetState extends ConsumerState<AuthBottomSheet> {
           key: const ValueKey(AuthStep.completeOAuth),
           state: state,
           notifier: notifier,
-          alertWidget: _buildAlert(state),
+          alertWidget: _buildAlert(state, notifier),
           onCompleted: () => Navigator.pop(context),
         );
     }
@@ -228,7 +277,7 @@ class _AuthBottomSheetState extends ConsumerState<AuthBottomSheet> {
   // ==========================================
   Widget _buildLoginForm(AuthModalState state, AuthModalNotifier notifier) {
     return Form(
-      key: _formKey,
+      key: _loginFormKey,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -243,7 +292,7 @@ class _AuthBottomSheetState extends ConsumerState<AuthBottomSheet> {
           ),
           const SizedBox(height: 24),
 
-          _buildAlert(state),
+          _buildAlert(state, notifier),
 
           _buildTextField(
             'Телефон или почта',
@@ -289,10 +338,7 @@ class _AuthBottomSheetState extends ConsumerState<AuthBottomSheet> {
               GestureDetector(
                 onTap: state.isAnyLoading
                     ? null
-                    : () {
-                        _formKey.currentState?.reset();
-                        notifier.setStep(AuthStep.register);
-                      },
+                    : () => notifier.setStep(AuthStep.register),
                 child: const Text(
                   'Зарегистрироваться',
                   style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
@@ -300,7 +346,7 @@ class _AuthBottomSheetState extends ConsumerState<AuthBottomSheet> {
               ),
             ],
           ),
-          const SizedBox(height: 32),
+          const SizedBox(height: 24),
         ],
       ),
     );
@@ -311,7 +357,7 @@ class _AuthBottomSheetState extends ConsumerState<AuthBottomSheet> {
   // ==========================================
   Widget _buildRegisterForm(AuthModalState state, AuthModalNotifier notifier) {
     return Form(
-      key: _formKey,
+      key: _registerFormKey,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -321,12 +367,12 @@ class _AuthBottomSheetState extends ConsumerState<AuthBottomSheet> {
           ),
           const SizedBox(height: 4),
           const Text(
-            'Введите ваши данные для регистрации',
+            'Введите ваши данные. Если вы уже исполнитель Klinciti, укажите ваш действующий номер и пароль.',
             style: TextStyle(color: Colors.grey, fontSize: 13),
           ),
           const SizedBox(height: 24),
 
-          _buildAlert(state),
+          _buildAlert(state, notifier),
 
           Row(
             children: [
@@ -334,8 +380,7 @@ class _AuthBottomSheetState extends ConsumerState<AuthBottomSheet> {
                 child: _buildTextField(
                   'Имя',
                   _firstNameCtrl,
-                  validator: (v) =>
-                      (v == null || v.trim().isEmpty) ? 'Введите имя' : null,
+                  validator: (v) => _validateName(v, 'Введите имя'),
                 ),
               ),
               const SizedBox(width: 12),
@@ -343,16 +388,14 @@ class _AuthBottomSheetState extends ConsumerState<AuthBottomSheet> {
                 child: _buildTextField(
                   'Фамилия',
                   _lastNameCtrl,
-                  validator: (v) => (v == null || v.trim().isEmpty)
-                      ? 'Введите фамилию'
-                      : null,
+                  validator: (v) => _validateName(v, 'Введите фамилию'),
                 ),
               ),
             ],
           ),
           const SizedBox(height: 16),
           _buildTextField(
-            'Телефон',
+            'Телефон или почта',
             _identifierCtrl,
             validator: _validateIdentifier,
           ),
@@ -364,50 +407,8 @@ class _AuthBottomSheetState extends ConsumerState<AuthBottomSheet> {
             validator: _validatePassword,
           ),
 
-          const SizedBox(height: 24),
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              SizedBox(
-                width: 24,
-                height: 24,
-                child: Checkbox(
-                  value: _termsAccepted,
-                  activeColor: const Color(0xFF0F172A),
-                  onChanged: (val) {
-                    setState(() {
-                      _termsAccepted = val ?? false;
-                      _termsError = false;
-                    });
-                  },
-                ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    const Text(
-                      'Я принимаю Пользовательское соглашение и Политику обработки данных.',
-                      style: TextStyle(fontSize: 12, color: Colors.grey),
-                    ),
-                    if (_termsError)
-                      const Padding(
-                        padding: EdgeInsets.only(top: 4),
-                        child: Text(
-                          'Необходимо принять соглашение',
-                          style: TextStyle(
-                            color: Colors.red,
-                            fontSize: 10,
-                            fontWeight: FontWeight.bold,
-                          ),
-                        ),
-                      ),
-                  ],
-                ),
-              ),
-            ],
-          ),
+          const SizedBox(height: 20),
+          _buildTermsCheckbox(),
 
           const SizedBox(height: 24),
           _buildSubmitButton(state, 'Зарегистрироваться'),
@@ -420,17 +421,115 @@ class _AuthBottomSheetState extends ConsumerState<AuthBottomSheet> {
             child: GestureDetector(
               onTap: state.isAnyLoading
                   ? null
-                  : () {
-                      _formKey.currentState?.reset();
-                      notifier.setStep(AuthStep.login);
-                    },
+                  : () => notifier.setStep(AuthStep.login),
               child: const Text(
                 'Уже есть аккаунт? Войти',
                 style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
               ),
             ),
           ),
-          const SizedBox(height: 32),
+          const SizedBox(height: 24),
+        ],
+      ),
+    );
+  }
+
+  // ==========================================
+  // STEP 2B: ACTIVATE CUSTOMER ROLE (ON 403 ROLE_NOT_ENABLED)
+  // ==========================================
+  Widget _buildActivateRoleForm(
+    AuthModalState state,
+    AuthModalNotifier notifier,
+  ) {
+    return Form(
+      key: _activateRoleFormKey,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Align(
+            alignment: Alignment.centerLeft,
+            child: Container(
+              height: 52,
+              width: 52,
+              decoration: BoxDecoration(
+                color: const Color(0xFFE0F2FE),
+                borderRadius: BorderRadius.circular(14),
+              ),
+              child: const Icon(
+                LucideIcons.user_plus,
+                color: Color(0xFF0284C7),
+                size: 26,
+              ),
+            ),
+          ),
+          const SizedBox(height: 16),
+          const Text(
+            'Подключить профиль клиента',
+            style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold),
+          ),
+          const SizedBox(height: 8),
+          Container(
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: const Color(0xFFF0F9FF),
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: const Color(0xFFBAE6FD)),
+            ),
+            child: Text(
+              'Аккаунт ${state.identifier} уже зарегистрирован как исполнитель Klinciti. '
+              'Подключите профиль клиента — ваш номер и пароль сохранятся.',
+              style: const TextStyle(
+                fontSize: 13,
+                color: Color(0xFF0C4A6E),
+                height: 1.4,
+              ),
+            ),
+          ),
+          const SizedBox(height: 20),
+
+          _buildAlert(state, notifier),
+
+          Row(
+            children: [
+              Expanded(
+                child: _buildTextField(
+                  'Имя',
+                  _firstNameCtrl,
+                  validator: (v) => _validateName(v, 'Введите имя'),
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: _buildTextField(
+                  'Фамилия',
+                  _lastNameCtrl,
+                  validator: (v) => _validateName(v, 'Введите фамилию'),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 20),
+
+          _buildTermsCheckbox(),
+
+          const SizedBox(height: 24),
+          _buildSubmitButton(state, 'Подключить и получить код'),
+          const SizedBox(height: 12),
+          Center(
+            child: TextButton(
+              onPressed: state.isAnyLoading
+                  ? null
+                  : () => notifier.setStep(AuthStep.login),
+              child: const Text(
+                'Вернуться ко входу',
+                style: TextStyle(
+                  color: Colors.grey,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(height: 20),
         ],
       ),
     );
@@ -444,7 +543,7 @@ class _AuthBottomSheetState extends ConsumerState<AuthBottomSheet> {
     AuthModalNotifier notifier,
   ) {
     return Form(
-      key: _formKey,
+      key: _forgotFormKey,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.center,
         children: [
@@ -474,7 +573,7 @@ class _AuthBottomSheetState extends ConsumerState<AuthBottomSheet> {
           ),
           const SizedBox(height: 32),
 
-          _buildAlert(state),
+          _buildAlert(state, notifier),
 
           _buildTextField(
             '+7 (999) 000-00-00 или email',
@@ -484,7 +583,7 @@ class _AuthBottomSheetState extends ConsumerState<AuthBottomSheet> {
           const SizedBox(height: 24),
 
           _buildSubmitButton(state, 'Получить код'),
-          const SizedBox(height: 32),
+          const SizedBox(height: 24),
           TextButton(
             onPressed: state.isAnyLoading
                 ? null
@@ -494,7 +593,7 @@ class _AuthBottomSheetState extends ConsumerState<AuthBottomSheet> {
               style: TextStyle(color: Colors.grey, fontWeight: FontWeight.bold),
             ),
           ),
-          const SizedBox(height: 32),
+          const SizedBox(height: 24),
         ],
       ),
     );
@@ -508,7 +607,7 @@ class _AuthBottomSheetState extends ConsumerState<AuthBottomSheet> {
     AuthModalNotifier notifier,
   ) {
     return Form(
-      key: _formKey,
+      key: _resetFormKey,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -523,7 +622,7 @@ class _AuthBottomSheetState extends ConsumerState<AuthBottomSheet> {
           ),
           const SizedBox(height: 24),
 
-          _buildAlert(state),
+          _buildAlert(state, notifier),
 
           const Text(
             'НОВЫЙ ПАРОЛЬ',
@@ -563,9 +662,56 @@ class _AuthBottomSheetState extends ConsumerState<AuthBottomSheet> {
 
           const SizedBox(height: 32),
           _buildSubmitButton(state, 'Сохранить пароль'),
-          const SizedBox(height: 32),
+          const SizedBox(height: 24),
         ],
       ),
+    );
+  }
+
+  // --- SHARED TERMS CHECKBOX ---
+  Widget _buildTermsCheckbox() {
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        SizedBox(
+          width: 24,
+          height: 24,
+          child: Checkbox(
+            value: _termsAccepted,
+            activeColor: const Color(0xFF0F172A),
+            onChanged: (val) {
+              setState(() {
+                _termsAccepted = val ?? false;
+                _termsError = false;
+              });
+            },
+          ),
+        ),
+        const SizedBox(width: 12),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                'Я принимаю Пользовательское соглашение и Политику обработки данных.',
+                style: TextStyle(fontSize: 12, color: Colors.grey),
+              ),
+              if (_termsError)
+                const Padding(
+                  padding: EdgeInsets.only(top: 4),
+                  child: Text(
+                    'Необходимо принять соглашение',
+                    style: TextStyle(
+                      color: Colors.red,
+                      fontSize: 10,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ],
     );
   }
 
@@ -691,7 +837,7 @@ class _AuthBottomSheetState extends ConsumerState<AuthBottomSheet> {
   }) {
     return TextFormField(
       controller: ctrl,
-      obscureText: isPassword,
+      obscureText: isPassword && _obscurePassword,
       validator: validator,
       decoration: InputDecoration(
         hintText: hint,
@@ -701,6 +847,17 @@ class _AuthBottomSheetState extends ConsumerState<AuthBottomSheet> {
           horizontal: 16,
           vertical: 16,
         ),
+        suffixIcon: isPassword
+            ? IconButton(
+                icon: Icon(
+                  _obscurePassword ? LucideIcons.eye : LucideIcons.eye_off,
+                  size: 18,
+                  color: Colors.grey.shade600,
+                ),
+                onPressed: () =>
+                    setState(() => _obscurePassword = !_obscurePassword),
+              )
+            : null,
         border: OutlineInputBorder(
           borderRadius: BorderRadius.circular(12),
           borderSide: BorderSide.none,
@@ -709,10 +866,10 @@ class _AuthBottomSheetState extends ConsumerState<AuthBottomSheet> {
     );
   }
 
-  Widget _buildAlert(AuthModalState state) {
+  Widget _buildAlert(AuthModalState state, AuthModalNotifier notifier) {
     if (state.alertMessage == null) return const SizedBox.shrink();
     return Container(
-      margin: const EdgeInsets.only(bottom: 24),
+      margin: const EdgeInsets.only(bottom: 20),
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
         color: state.isErrorAlert ? Colors.red.shade50 : Colors.green.shade50,
@@ -723,28 +880,60 @@ class _AuthBottomSheetState extends ConsumerState<AuthBottomSheet> {
               : Colors.green.shade200,
         ),
       ),
-      child: Row(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Icon(
-            state.isErrorAlert
-                ? LucideIcons.circle_alert
-                : LucideIcons.circle_check,
-            color: state.isErrorAlert ? Colors.red : Colors.green,
-            size: 20,
+          Row(
+            children: [
+              Icon(
+                state.isErrorAlert
+                    ? LucideIcons.circle_alert
+                    : LucideIcons.circle_check,
+                color: state.isErrorAlert ? Colors.red : Colors.green,
+                size: 20,
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Text(
+                  state.alertMessage!,
+                  style: TextStyle(
+                    color: state.isErrorAlert
+                        ? Colors.red.shade900
+                        : Colors.green.shade900,
+                    fontSize: 13,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              ),
+            ],
           ),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Text(
-              state.alertMessage!,
-              style: TextStyle(
-                color: state.isErrorAlert
-                    ? Colors.red.shade900
-                    : Colors.green.shade900,
-                fontSize: 13,
-                fontWeight: FontWeight.w500,
+          if (state.showRoleUpgradeCta && state.step != AuthStep.register) ...[
+            const SizedBox(height: 10),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: TextButton.icon(
+                style: TextButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 6,
+                  ),
+                  backgroundColor: Colors.white,
+                  foregroundColor: const Color(0xFF0F172A),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                ),
+                onPressed: state.isAnyLoading
+                    ? null
+                    : () => notifier.setStep(AuthStep.register),
+                icon: const Icon(LucideIcons.user_plus, size: 15),
+                label: const Text(
+                  'Подключить профиль клиента',
+                  style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700),
+                ),
               ),
             ),
-          ),
+          ],
         ],
       ),
     );
@@ -956,7 +1145,9 @@ class _OtpFormWidgetState extends State<_OtpFormWidget>
   }
 
   Future<void> _submitOtp() async {
-    if (_otpCtrl.text.length != 6) return;
+    if (_otpCtrl.text.length != 6 || widget.state.isLoading || _isShaking) {
+      return;
+    }
 
     widget.notifier.clearAlert();
 
@@ -1146,7 +1337,7 @@ class _OtpFormWidgetState extends State<_OtpFormWidget>
                   ),
           ),
         ),
-        const SizedBox(height: 32),
+        const SizedBox(height: 24),
       ],
     );
   }
@@ -1283,9 +1474,13 @@ class _OAuthCompleteStepWidgetState
   Widget build(BuildContext context) {
     final user = ref.watch(currentUserProvider);
     final existingMobile = (user?['mobile'] ?? '').toString().trim();
-    final bool hasProviderPhone = existingMobile.isNotEmpty;
-    final bool needsPhoneVerification = !hasProviderPhone;
+    final isMobileVerified = user?['mobile_verified'] != null;
+    final bool hasVerifiedPhone = existingMobile.isNotEmpty && isMobileVerified;
+    final bool needsPhoneVerification = !hasVerifiedPhone;
     final bool otpSent = widget.state.oauthOtpSent;
+    final formattedMobile = existingMobile.startsWith('+')
+        ? existingMobile
+        : '+$existingMobile';
 
     return Form(
       key: _phoneFormKey,
@@ -1324,7 +1519,7 @@ class _OAuthCompleteStepWidgetState
 
           widget.alertWidget,
 
-          if (hasProviderPhone) ...[
+          if (hasVerifiedPhone) ...[
             Container(
               padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
               decoration: BoxDecoration(
@@ -1342,7 +1537,7 @@ class _OAuthCompleteStepWidgetState
                   const SizedBox(width: 10),
                   Expanded(
                     child: Text(
-                      'Телефон подтвержден: +$existingMobile',
+                      'Телефон подтвержден: $formattedMobile',
                       style: TextStyle(
                         color: Colors.green.shade900,
                         fontWeight: FontWeight.w600,
@@ -1570,7 +1765,7 @@ class _OAuthCompleteStepWidgetState
               ),
             ),
           ),
-          const SizedBox(height: 24),
+          const SizedBox(height: 16),
         ],
       ),
     );

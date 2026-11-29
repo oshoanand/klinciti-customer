@@ -1,14 +1,15 @@
 import 'package:dio/dio.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../../core/network/api_client.dart';
 import '../../../core/network/api_exceptions.dart';
+import '../data/auth_repository.dart';
 import '../services/oauth_service.dart';
 import 'auth_provider.dart';
 
 enum AuthStep {
   login,
   register,
+  activateRole,
   forgotPassword,
   otp,
   resetPassword,
@@ -22,20 +23,26 @@ class AuthModalState {
   final OtpContext otpContext;
   final String identifier;
   final String verifiedOtp;
+
+  /// In-memory only: carries the already-verified password from login -> activateRole
+  final String pendingUpgradePassword;
   final bool isLoading;
   final OAuthProviderType? activeOAuthProvider;
   final bool oauthOtpSent;
+  final bool showRoleUpgradeCta;
   final String? alertMessage;
   final bool isErrorAlert;
 
-  AuthModalState({
+  const AuthModalState({
     this.step = AuthStep.login,
     this.otpContext = OtpContext.auth,
     this.identifier = '',
     this.verifiedOtp = '',
+    this.pendingUpgradePassword = '',
     this.isLoading = false,
     this.activeOAuthProvider,
     this.oauthOtpSent = false,
+    this.showRoleUpgradeCta = false,
     this.alertMessage,
     this.isErrorAlert = false,
   });
@@ -47,10 +54,13 @@ class AuthModalState {
     OtpContext? otpContext,
     String? identifier,
     String? verifiedOtp,
+    String? pendingUpgradePassword,
+    bool clearPendingUpgradePassword = false,
     bool? isLoading,
     OAuthProviderType? activeOAuthProvider,
     bool clearOAuthProvider = false,
     bool? oauthOtpSent,
+    bool? showRoleUpgradeCta,
     String? alertMessage,
     bool? isErrorAlert,
     bool clearAlert = false,
@@ -60,11 +70,15 @@ class AuthModalState {
       otpContext: otpContext ?? this.otpContext,
       identifier: identifier ?? this.identifier,
       verifiedOtp: verifiedOtp ?? this.verifiedOtp,
+      pendingUpgradePassword: clearPendingUpgradePassword
+          ? ''
+          : (pendingUpgradePassword ?? this.pendingUpgradePassword),
       isLoading: isLoading ?? this.isLoading,
       activeOAuthProvider: clearOAuthProvider
           ? null
           : (activeOAuthProvider ?? this.activeOAuthProvider),
       oauthOtpSent: oauthOtpSent ?? this.oauthOtpSent,
+      showRoleUpgradeCta: showRoleUpgradeCta ?? this.showRoleUpgradeCta,
       alertMessage: clearAlert ? null : (alertMessage ?? this.alertMessage),
       isErrorAlert: isErrorAlert ?? this.isErrorAlert,
     );
@@ -74,48 +88,60 @@ class AuthModalState {
 final authModalProvider =
     StateNotifierProvider.autoDispose<AuthModalNotifier, AuthModalState>((ref) {
       return AuthModalNotifier(
-        ref.watch(apiClientProvider),
+        ref.watch(authRepositoryProvider),
         ref.watch(oauthServiceProvider),
         ref,
       );
     });
 
 class AuthModalNotifier extends StateNotifier<AuthModalState> {
-  final ApiClient _api;
+  final AuthRepository _repo;
   final OAuthService _oauth;
   final Ref _ref;
 
-  AuthModalNotifier(this._api, this._oauth, this._ref)
-    : super(AuthModalState());
+  AuthModalNotifier(this._repo, this._oauth, this._ref)
+    : super(const AuthModalState());
 
-  void setStep(AuthStep step) =>
-      state = state.copyWith(step: step, clearAlert: true);
+  void setStep(AuthStep step) {
+    state = state.copyWith(
+      step: step,
+      clearAlert: true,
+      showRoleUpgradeCta: false,
+      clearPendingUpgradePassword: step != AuthStep.activateRole,
+    );
+  }
 
-  void clearAlert() => state = state.copyWith(clearAlert: true);
+  void clearAlert() =>
+      state = state.copyWith(clearAlert: true, showRoleUpgradeCta: false);
 
   void resetOAuthPhoneEntry() =>
       state = state.copyWith(oauthOtpSent: false, clearAlert: true);
 
-  String _extractErrorMessage(Object e) {
-    if (e is ApiException) return e.message;
-    if (e is DioException) return ApiException.fromDioException(e).message;
-    return e.toString().replaceFirst('Exception: ', '');
+  ApiException _toApiException(Object e) {
+    if (e is ApiException) return e;
+    if (e is DioException) return ApiException.fromDioException(e);
+    return ApiException(e.toString().replaceFirst('Exception: ', ''));
   }
 
-  // 1. LOGIN ROUTE
+  // 1. LOGIN ROUTE (Sends appContext: 'CUSTOMER' & handles 403 ROLE_NOT_ENABLED)
   Future<bool> login(String identifier, String password) async {
+    if (state.isAnyLoading) return false;
+    final trimmedId = identifier.trim();
+
     state = state.copyWith(
       isLoading: true,
-      identifier: identifier,
+      identifier: trimmedId,
       clearAlert: true,
+      showRoleUpgradeCta: false,
     );
+
     try {
-      final res = await _api.dio.post(
-        '/auth/login',
-        data: {'identifier': identifier, 'password': password},
+      final result = await _repo.login(
+        identifier: trimmedId,
+        password: password,
       );
 
-      if (res.data['needsVerification'] == true) {
+      if (result.needsVerification) {
         state = state.copyWith(
           isLoading: false,
           step: AuthStep.otp,
@@ -126,18 +152,61 @@ class AuthModalNotifier extends StateNotifier<AuthModalState> {
         return false;
       }
 
-      await _ref.read(authControllerProvider).saveSession(res.data);
+      await _ref.read(authControllerProvider).saveAuthSession(result);
 
-      state = state.copyWith(isLoading: false);
-      return true;
-    } catch (e) {
       state = state.copyWith(
         isLoading: false,
-        alertMessage: _extractErrorMessage(e),
+        clearPendingUpgradePassword: true,
+      );
+      return true;
+    } catch (e) {
+      final apiErr = _toApiException(e);
+
+      // Existing Worker account logging into Customer app -> offer 1-step Customer activation
+      if (apiErr.isRoleNotEnabled) {
+        state = state.copyWith(
+          isLoading: false,
+          step: AuthStep.activateRole,
+          identifier: trimmedId,
+          pendingUpgradePassword: password,
+          clearAlert: true,
+          showRoleUpgradeCta: false,
+        );
+        return false;
+      }
+
+      state = state.copyWith(
+        isLoading: false,
+        alertMessage: apiErr.message,
         isErrorAlert: true,
       );
       return false;
     }
+  }
+
+  // 1b. ACTIVATE CUSTOMER PROFILE FOR EXISTING WORKER ACCOUNT
+  Future<void> activateCustomerProfile({
+    required String firstName,
+    required String lastName,
+  }) async {
+    if (state.isAnyLoading) return;
+
+    if (state.identifier.isEmpty || state.pendingUpgradePassword.isEmpty) {
+      state = state.copyWith(
+        step: AuthStep.register,
+        clearPendingUpgradePassword: true,
+        alertMessage: 'Введите номер телефона и пароль от вашего аккаунта.',
+        isErrorAlert: true,
+      );
+      return;
+    }
+
+    await registerUser(
+      firstName: firstName,
+      lastName: lastName,
+      identifier: state.identifier,
+      password: state.pendingUpgradePassword,
+    );
   }
 
   // 2. OAUTH LOGIN / REGISTER (YANDEX ID, VK ID, MAIL.RU)
@@ -147,7 +216,11 @@ class AuthModalNotifier extends StateNotifier<AuthModalState> {
   }) async {
     if (state.isAnyLoading) return false;
 
-    state = state.copyWith(activeOAuthProvider: provider, clearAlert: true);
+    state = state.copyWith(
+      activeOAuthProvider: provider,
+      clearAlert: true,
+      showRoleUpgradeCta: false,
+    );
 
     try {
       final authResult = await _oauth.authenticate(provider);
@@ -169,19 +242,21 @@ class AuthModalNotifier extends StateNotifier<AuthModalState> {
           oauthOtpSent: false,
           clearAlert: true,
         );
-        return false; // Keep modal open for phone + terms completion
+        return false;
       }
 
       state = state.copyWith(clearOAuthProvider: true);
-      return true; // Fully completed -> close modal
+      return true;
     } on OAuthCancelledException {
       state = state.copyWith(clearOAuthProvider: true);
       return false;
     } catch (e) {
+      final apiErr = _toApiException(e);
       state = state.copyWith(
         clearOAuthProvider: true,
-        alertMessage: _extractErrorMessage(e),
+        alertMessage: apiErr.message,
         isErrorAlert: true,
+        showRoleUpgradeCta: apiErr.isRoleNotEnabled,
       );
       return false;
     }
@@ -189,6 +264,7 @@ class AuthModalNotifier extends StateNotifier<AuthModalState> {
 
   // 2b. SEND SMS OTP FOR OAUTH PHONE COMPLETION
   Future<bool> sendOAuthPhoneOtp(String mobile) async {
+    if (state.isAnyLoading) return false;
     final trimmed = mobile.trim();
     if (trimmed.isEmpty) return false;
 
@@ -198,21 +274,18 @@ class AuthModalNotifier extends StateNotifier<AuthModalState> {
       clearAlert: true,
     );
     try {
-      await _api.dio.post(
-        '/auth/oauth/send-phone-otp',
-        data: {'mobile': trimmed},
-      );
+      final res = await _repo.sendOAuthPhoneOtp(trimmed);
       state = state.copyWith(
         isLoading: false,
         oauthOtpSent: true,
-        alertMessage: 'Код подтверждения отправлен по SMS',
+        alertMessage: res.message,
         isErrorAlert: false,
       );
       return true;
     } catch (e) {
       state = state.copyWith(
         isLoading: false,
-        alertMessage: _extractErrorMessage(e),
+        alertMessage: _toApiException(e).message,
         isErrorAlert: true,
       );
       return false;
@@ -225,80 +298,67 @@ class AuthModalNotifier extends StateNotifier<AuthModalState> {
     String? otp,
     required bool termsAccepted,
   }) async {
+    if (state.isAnyLoading) return false;
+
     state = state.copyWith(isLoading: true, clearAlert: true);
     try {
-      final res = await _api.dio.patch(
-        '/auth/oauth/complete',
-        data: <String, dynamic>{
-          if (mobile != null && mobile.trim().isNotEmpty)
-            'mobile': mobile.trim(),
-          if (otp != null && otp.trim().isNotEmpty) 'otp': otp.trim(),
-          'termsAccepted': termsAccepted,
-        },
+      final updatedUser = await _repo.completeOAuthOnboarding(
+        mobile: mobile,
+        otp: otp,
+        termsAccepted: termsAccepted,
       );
-
-      final data = res.data is Map
-          ? Map<String, dynamic>.from(res.data as Map)
-          : <String, dynamic>{};
-      final updatedUser = data['user'] is Map
-          ? Map<String, dynamic>.from(data['user'] as Map)
-          : <String, dynamic>{
-              if (mobile != null && mobile.trim().isNotEmpty)
-                'mobile': mobile.trim(),
-              'terms_accepted': termsAccepted,
-              'oauth_completed': true,
-            };
 
       await _ref.read(authControllerProvider).updateCurrentUser(updatedUser);
 
       state = state.copyWith(isLoading: false, oauthOtpSent: false);
-      return true; // Onboarding finished -> close modal
+      return true;
     } catch (e) {
       state = state.copyWith(
         isLoading: false,
-        alertMessage: _extractErrorMessage(e),
+        alertMessage: _toApiException(e).message,
         isErrorAlert: true,
       );
       return false;
     }
   }
 
-  // 3. REGISTER ROUTE
+  // 3. REGISTER ROUTE (Also handles Worker -> Customer role upgrade on same phone/email)
   Future<void> registerUser({
     required String firstName,
     required String lastName,
     required String identifier,
     required String password,
   }) async {
+    if (state.isAnyLoading) return;
+    final trimmedId = identifier.trim();
+
     state = state.copyWith(
       isLoading: true,
-      identifier: identifier,
+      identifier: trimmedId,
       clearAlert: true,
+      showRoleUpgradeCta: false,
     );
     try {
-      await _api.dio.post(
-        '/auth/register',
-        data: {
-          'firstName': firstName,
-          'lastName': lastName,
-          'identifier': identifier,
-          'password': password,
-          'role': 'CUSTOMER',
-          'termsAccepted': true,
-        },
+      final result = await _repo.register(
+        firstName: firstName.trim(),
+        lastName: lastName.trim(),
+        identifier: trimmedId,
+        password: password,
+        termsAccepted: true,
       );
 
       state = state.copyWith(
         isLoading: false,
+        clearPendingUpgradePassword: true,
         step: AuthStep.otp,
         otpContext: OtpContext.register,
-        alertMessage: 'Код отправлен. Подтвердите контактные данные',
+        alertMessage: result.message,
         isErrorAlert: false,
       );
     } catch (e) {
       state = state.copyWith(
         isLoading: false,
-        alertMessage: _extractErrorMessage(e),
+        alertMessage: _toApiException(e).message,
         isErrorAlert: true,
       );
     }
@@ -306,27 +366,27 @@ class AuthModalNotifier extends StateNotifier<AuthModalState> {
 
   // 4. FORGOT PASSWORD ROUTE
   Future<void> forgotPassword(String identifier) async {
+    if (state.isAnyLoading) return;
+    final trimmedId = identifier.trim();
+
     state = state.copyWith(
       isLoading: true,
-      identifier: identifier,
+      identifier: trimmedId,
       clearAlert: true,
     );
     try {
-      await _api.dio.post(
-        '/auth/forgot-password',
-        data: {'identifier': identifier},
-      );
+      final msg = await _repo.forgotPassword(trimmedId);
       state = state.copyWith(
         isLoading: false,
         step: AuthStep.otp,
         otpContext: OtpContext.reset,
-        alertMessage: 'Код для сброса пароля отправлен',
+        alertMessage: msg,
         isErrorAlert: false,
       );
     } catch (e) {
       state = state.copyWith(
         isLoading: false,
-        alertMessage: _extractErrorMessage(e),
+        alertMessage: _toApiException(e).message,
         isErrorAlert: true,
       );
     }
@@ -334,63 +394,59 @@ class AuthModalNotifier extends StateNotifier<AuthModalState> {
 
   // 5. RESEND OTP ROUTE
   Future<bool> resendOtp() async {
-    if (state.identifier.isEmpty) return false;
+    if (state.isAnyLoading || state.identifier.isEmpty) return false;
     state = state.copyWith(isLoading: true, clearAlert: true);
     try {
-      await _api.dio.post(
-        '/auth/resend-otp',
-        data: {
-          'identifier': state.identifier,
-          'context': state.otpContext.name.toUpperCase(),
-        },
+      final res = await _repo.resendOtp(
+        identifier: state.identifier,
+        context: state.otpContext.name.toUpperCase(),
       );
       state = state.copyWith(
         isLoading: false,
-        alertMessage: 'Новый код подтверждения отправлен',
+        alertMessage: res.message,
         isErrorAlert: false,
       );
       return true;
     } catch (e) {
       state = state.copyWith(
         isLoading: false,
-        alertMessage: _extractErrorMessage(e),
+        alertMessage: _toApiException(e).message,
         isErrorAlert: true,
       );
       return false;
     }
   }
 
-  // 6. VERIFY OTP ROUTE
+  // 6. VERIFY OTP ROUTE (Sends appContext: 'CUSTOMER')
   Future<bool> verifyOtp(String otp) async {
+    if (state.isAnyLoading) return false;
     state = state.copyWith(isLoading: true, clearAlert: true);
     try {
-      final res = await _api.dio.post(
-        '/auth/verify-otp',
-        data: {
-          'identifier': state.identifier,
-          'otp': otp,
-          'context': state.otpContext.name.toUpperCase(),
-        },
+      final result = await _repo.verifyOtp(
+        identifier: state.identifier,
+        otp: otp.trim(),
+        context: state.otpContext.name.toUpperCase(),
       );
 
       if (state.otpContext == OtpContext.reset) {
         state = state.copyWith(
           isLoading: false,
-          verifiedOtp: otp,
+          verifiedOtp: otp.trim(),
           step: AuthStep.resetPassword,
         );
         return false;
-      } else {
-        await _ref.read(authControllerProvider).saveSession(res.data);
-
-        state = state.copyWith(isLoading: false);
-        return true;
       }
+
+      await _ref.read(authControllerProvider).saveAuthSession(result);
+      state = state.copyWith(isLoading: false);
+      return true;
     } catch (e) {
+      final apiErr = _toApiException(e);
       state = state.copyWith(
         isLoading: false,
-        alertMessage: _extractErrorMessage(e),
+        alertMessage: apiErr.message,
         isErrorAlert: true,
+        showRoleUpgradeCta: apiErr.isRoleNotEnabled,
       );
       return false;
     }
@@ -398,27 +454,25 @@ class AuthModalNotifier extends StateNotifier<AuthModalState> {
 
   // 7. RESET PASSWORD ROUTE
   Future<void> resetPassword(String newPassword) async {
+    if (state.isAnyLoading) return;
     state = state.copyWith(isLoading: true, clearAlert: true);
     try {
-      await _api.dio.post(
-        '/auth/reset-password',
-        data: {
-          'identifier': state.identifier,
-          'otp': state.verifiedOtp,
-          'newPassword': newPassword,
-        },
+      final msg = await _repo.resetPassword(
+        identifier: state.identifier,
+        otp: state.verifiedOtp,
+        newPassword: newPassword,
       );
 
       state = state.copyWith(
         isLoading: false,
         step: AuthStep.login,
-        alertMessage: 'Пароль успешно изменен. Теперь вы можете войти',
+        alertMessage: '$msg. Теперь вы можете войти',
         isErrorAlert: false,
       );
     } catch (e) {
       state = state.copyWith(
         isLoading: false,
-        alertMessage: _extractErrorMessage(e),
+        alertMessage: _toApiException(e).message,
         isErrorAlert: true,
       );
     }

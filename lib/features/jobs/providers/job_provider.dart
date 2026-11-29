@@ -102,6 +102,7 @@ class CustomerJobMutationNotifier extends StateNotifier<bool> {
     _ref.invalidate(customerJobDetailProvider(jobId));
 
     for (final status in const [
+      'ALL',
       'PENDING',
       'ACCEPTED',
       'ONGOING',
@@ -234,7 +235,7 @@ class CustomerJobMutationNotifier extends StateNotifier<bool> {
       _ref.invalidate(customerJobsListProvider('PENDING'));
       _ref.invalidate(customerJobsListProvider('ALL'));
       // If you have a single-job detail provider, also invalidate it here:
-      // _ref.invalidate(customerJobDetailProvider(jobId));
+      _ref.invalidate(customerJobDetailProvider(jobId));
 
       return updated;
     } finally {

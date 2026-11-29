@@ -48,6 +48,7 @@ class PaymentMethodSelector extends ConsumerStatefulWidget {
   final int maxCashKopeks;
   final bool cashAllowedForCustomer;
   final bool workerCanAcceptCash;
+  final String? cashUnavailableReason;
   final bool enabled;
   final SelectedPaymentOption? selectedOption;
   final ValueChanged<SelectedPaymentOption> onChanged;
@@ -58,6 +59,7 @@ class PaymentMethodSelector extends ConsumerStatefulWidget {
     this.maxCashKopeks = 1000000, // 10 000 ₽
     this.cashAllowedForCustomer = true,
     this.workerCanAcceptCash = true,
+    this.cashUnavailableReason,
     this.enabled = true,
     this.selectedOption,
     required this.onChanged,
@@ -71,7 +73,7 @@ class PaymentMethodSelector extends ConsumerStatefulWidget {
 class _PaymentMethodSelectorState extends ConsumerState<PaymentMethodSelector>
     with WidgetsBindingObserver {
   SelectedPaymentOption? _localSelection;
-  bool _hasSyncedInitialDefault = false;
+  SelectedPaymentOption? _lastNotifiedOption;
   bool _isLinkingCard = false;
   bool _isSyncingCards = false;
   bool _awaitingExternalCardLink = false;
@@ -131,9 +133,27 @@ class _PaymentMethodSelectorState extends ConsumerState<PaymentMethodSelector>
     return _resolveDefaultOption(prefs);
   }
 
+  void _syncParentIfNeeded(SelectedPaymentOption active) {
+    if (widget.selectedOption == active) {
+      _lastNotifiedOption = active;
+      return;
+    }
+    if (_lastNotifiedOption == active) return;
+
+    _lastNotifiedOption = active;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _localSelection = active;
+      widget.onChanged(active);
+    });
+  }
+
   void _select(SelectedPaymentOption option) {
     if (!widget.enabled) return;
-    setState(() => _localSelection = option);
+    setState(() {
+      _localSelection = option;
+      _lastNotifiedOption = option;
+    });
     widget.onChanged(option);
   }
 
@@ -204,12 +224,14 @@ class _PaymentMethodSelectorState extends ConsumerState<PaymentMethodSelector>
       return 'Оплата наличными временно недоступна для вашего аккаунта';
     }
     if (!widget.workerCanAcceptCash) {
+      final reason = widget.cashUnavailableReason?.trim();
+      if (reason != null && reason.isNotEmpty) return reason;
       return 'Недоступно для этого мастера — выберите оплату картой';
     }
     if (widget.totalAmountKopeks > widget.maxCashKopeks) {
       return 'Доступно только для заказов до ${formatRubFromKopeks(widget.maxCashKopeks)}';
     }
-    return 'Передается исполнителю напрямую после уборки';
+    return 'Передается исполнителю напрямую после выполнения работы';
   }
 
   @override
@@ -286,16 +308,7 @@ class _PaymentMethodSelectorState extends ConsumerState<PaymentMethodSelector>
           ),
           data: (prefs) {
             final active = _effectiveSelection(prefs);
-
-            // Push resolved profile default to parent once after preferences load
-            if (!_hasSyncedInitialDefault && widget.selectedOption == null) {
-              _hasSyncedInitialDefault = true;
-              WidgetsBinding.instance.addPostFrameCallback((_) {
-                if (!mounted) return;
-                _localSelection = active;
-                widget.onChanged(active);
-              });
-            }
+            _syncParentIfNeeded(active);
 
             return Column(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -323,21 +336,23 @@ class _PaymentMethodSelectorState extends ConsumerState<PaymentMethodSelector>
                   );
                 }),
 
-                // 2. Pay with One-Time New Card (if customer hasn't linked one yet)
-                if (prefs.savedCards.isEmpty) ...[
-                  _OptionTile(
-                    icon: LucideIcons.credit_card,
-                    title: 'Банковской картой онлайн',
-                    subtitle: 'Безопасная сделка — оплата новой картой',
-                    badge: prefs.defaultPaymentMethod == 'CARD'
-                        ? 'По умолчанию'
-                        : null,
-                    selected: active == const SelectedPaymentOption.newCard(),
-                    enabled: widget.enabled,
-                    onTap: () => _select(const SelectedPaymentOption.newCard()),
-                  ),
-                  const SizedBox(height: 10),
-                ],
+                // 2. Always allow paying with a one-time new card
+                _OptionTile(
+                  icon: LucideIcons.credit_card,
+                  title: prefs.savedCards.isEmpty
+                      ? 'Банковской картой онлайн'
+                      : 'Другой банковской картой',
+                  subtitle: 'Безопасная сделка — оплата новой картой',
+                  badge:
+                      prefs.savedCards.isEmpty &&
+                          prefs.defaultPaymentMethod == 'CARD'
+                      ? 'По умолчанию'
+                      : null,
+                  selected: active == const SelectedPaymentOption.newCard(),
+                  enabled: widget.enabled,
+                  onTap: () => _select(const SelectedPaymentOption.newCard()),
+                ),
+                const SizedBox(height: 10),
 
                 // 3. Cash Payment Option
                 _OptionTile(

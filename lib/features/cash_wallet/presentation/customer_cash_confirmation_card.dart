@@ -10,6 +10,7 @@ class CustomerCashConfirmationCard extends ConsumerStatefulWidget {
   final String
   paymentStatus; // 'CASH_DUE' | 'CASH_CONFIRMED' | 'DISPUTED' | 'PENDING'
   final int totalAmountKopeks;
+  final String? cashDisputeReason;
   final VoidCallback onStatusUpdated;
 
   const CustomerCashConfirmationCard({
@@ -17,6 +18,7 @@ class CustomerCashConfirmationCard extends ConsumerStatefulWidget {
     required this.jobId,
     required this.paymentStatus,
     required this.totalAmountKopeks,
+    this.cashDisputeReason,
     required this.onStatusUpdated,
   });
 
@@ -44,6 +46,9 @@ class _CustomerCashConfirmationCardState
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
+          backgroundColor: confirmed
+              ? const Color(0xFF059669)
+              : const Color(0xFFD97706),
           content: Text(
             confirmed
                 ? 'Оплата наличными подтверждена. Спасибо!'
@@ -54,114 +59,40 @@ class _CustomerCashConfirmationCardState
       widget.onStatusUpdated();
     } catch (err) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text(extractApiError(err))));
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          backgroundColor: const Color(0xFFDC2626),
+          content: Text(extractApiError(err)),
+        ),
+      );
     } finally {
       if (mounted) setState(() => _isSubmitting = false);
     }
   }
 
   Future<void> _openDisputeSheet() async {
-    final controller = TextEditingController();
-    final presets = [
-      'Исполнитель запросил большую сумму',
-      'Оплата еще не передана',
-      'Работа выполнена не полностью',
-    ];
-    String? selectedPreset;
-
     final reason = await showModalBottomSheet<String>(
       context: context,
+      useRootNavigator: true,
       isScrollControlled: true,
       backgroundColor: Colors.white,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
       ),
-      builder: (sheetCtx) => StatefulBuilder(
-        builder: (ctx, setSheetState) => Padding(
-          padding: EdgeInsets.fromLTRB(
-            20,
-            16,
-            20,
-            MediaQuery.viewInsetsOf(ctx).bottom + 20,
-          ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text(
-                'Сообщить о проблеме с оплатой',
-                style: TextStyle(
-                  fontSize: 17,
-                  fontWeight: FontWeight.w700,
-                  color: Color(0xFF0F172A),
-                ),
-              ),
-              const SizedBox(height: 12),
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: presets.map((preset) {
-                  final active = selectedPreset == preset;
-                  return ChoiceChip(
-                    label: Text(preset),
-                    selected: active,
-                    onSelected: (_) {
-                      setSheetState(() {
-                        selectedPreset = preset;
-                        controller.text = preset;
-                      });
-                    },
-                  );
-                }).toList(),
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: controller,
-                maxLines: 3,
-                decoration: InputDecoration(
-                  hintText: 'Опишите ситуацию подробнее (мин. 5 символов)...',
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(14),
-                  ),
-                ),
-              ),
-              const SizedBox(height: 16),
-              SizedBox(
-                width: double.infinity,
-                child: FilledButton(
-                  style: FilledButton.styleFrom(
-                    backgroundColor: const Color(0xFFDC2626),
-                    padding: const EdgeInsets.symmetric(vertical: 14),
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(14),
-                    ),
-                  ),
-                  onPressed: () {
-                    final text = controller.text.trim();
-                    if (text.length < 5) return;
-                    Navigator.pop(sheetCtx, text);
-                  },
-                  child: const Text('Отправить спор в поддержку'),
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
+      builder: (_) => const _CashDisputeSheet(),
     );
 
-    controller.dispose();
-    if (reason != null) {
+    if (reason != null && mounted) {
       await _submit(confirmed: false, disputeReason: reason);
     }
   }
 
   @override
   Widget build(BuildContext context) {
+    final status = widget.paymentStatus.trim().toUpperCase();
     final amountText = formatRubFromKopeks(widget.totalAmountKopeks);
 
-    if (widget.paymentStatus == 'CASH_CONFIRMED') {
+    if (status == 'CASH_CONFIRMED') {
       return _StatusBanner(
         icon: LucideIcons.circle_check,
         color: const Color(0xFF059669),
@@ -171,14 +102,16 @@ class _CustomerCashConfirmationCardState
       );
     }
 
-    if (widget.paymentStatus == 'DISPUTED') {
-      return const _StatusBanner(
+    if (status == 'DISPUTED') {
+      final hasReason =
+          widget.cashDisputeReason != null &&
+          widget.cashDisputeReason!.trim().isNotEmpty;
+      return _StatusBanner(
         icon: LucideIcons.triangle_alert,
-        color: Color(0xFFD97706),
-        bgColor: Color(0xFFFFFBEB),
+        color: const Color(0xFFD97706),
+        bgColor: const Color(0xFFFFFBEB),
         title: 'Спор на рассмотрении',
-        subtitle:
-            'Администратор klinciti проверяет детали оплаты и свяжется с вами.',
+        subtitle: hasReason ? widget.cashDisputeReason!.trim() : 'Администратор Klinciti проверяет детали оплаты и свяжется с вами.',
       );
     }
 
@@ -269,6 +202,131 @@ class _CustomerCashConfirmationCardState
             ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+class _CashDisputeSheet extends StatefulWidget {
+  const _CashDisputeSheet();
+
+  @override
+  State<_CashDisputeSheet> createState() => _CashDisputeSheetState();
+}
+
+class _CashDisputeSheetState extends State<_CashDisputeSheet> {
+  static const List<String> _presets = [
+    'Исполнитель запросил большую сумму',
+    'Оплата еще не передана',
+    'Работа выполнена не полностью',
+  ];
+
+  final _controller = TextEditingController();
+  String? _selectedPreset;
+  String? _errorText;
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    final text = _controller.text.trim();
+    if (text.length < 5) {
+      setState(() => _errorText = 'Укажите причину (минимум 5 символов)');
+      return;
+    }
+    Navigator.of(context, rootNavigator: true).pop(text);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return SafeArea(
+      top: false,
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(
+          20,
+          14,
+          20,
+          MediaQuery.viewInsetsOf(context).bottom + 20,
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Center(
+              child: Container(
+                width: 36,
+                height: 4,
+                decoration: BoxDecoration(
+                  color: const Color(0xFFE2E8F0),
+                  borderRadius: BorderRadius.circular(2),
+                ),
+              ),
+            ),
+            const SizedBox(height: 14),
+            const Text(
+              'Сообщить о проблеме с оплатой',
+              style: TextStyle(
+                fontSize: 17,
+                fontWeight: FontWeight.w700,
+                color: Color(0xFF0F172A),
+              ),
+            ),
+            const SizedBox(height: 12),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: _presets.map((preset) {
+                final active = _selectedPreset == preset;
+                return ChoiceChip(
+                  label: Text(preset),
+                  selected: active,
+                  onSelected: (_) {
+                    setState(() {
+                      _selectedPreset = preset;
+                      _controller.text = preset;
+                      _errorText = null;
+                    });
+                  },
+                );
+              }).toList(),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _controller,
+              maxLines: 3,
+              onChanged: (_) {
+                if (_errorText != null) {
+                  setState(() => _errorText = null);
+                }
+              },
+              decoration: InputDecoration(
+                hintText: 'Опишите ситуацию подробнее (мин. 5 символов)...',
+                errorText: _errorText,
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(14),
+                ),
+              ),
+            ),
+            const SizedBox(height: 16),
+            SizedBox(
+              width: double.infinity,
+              child: FilledButton(
+                style: FilledButton.styleFrom(
+                  backgroundColor: const Color(0xFFDC2626),
+                  padding: const EdgeInsets.symmetric(vertical: 14),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(14),
+                  ),
+                ),
+                onPressed: _submit,
+                child: const Text('Отправить спор в поддержку'),
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }

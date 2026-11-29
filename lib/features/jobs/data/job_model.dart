@@ -82,6 +82,8 @@ class CustomerJobModel {
   final String? categoryName;
   final String? subcategoryName;
 
+  final String? cashUnavailableReason;
+
   const CustomerJobModel({
     required this.id,
     this.categoryId,
@@ -114,12 +116,15 @@ class CustomerJobModel {
     this.workerCanAcceptCash = true,
     this.categoryName,
     this.subcategoryName,
+
+    this.cashUnavailableReason,
   });
 
   bool get isCashJob => paymentMethod?.toUpperCase() == 'CASH';
 
   bool get isCashConfirmed =>
       isCashJob && paymentStatus?.toUpperCase() == 'CASH_CONFIRMED';
+  bool get isWorkerCashConfirmed => workerCashConfirmedAt != null;
 
   bool get isCashDisputed =>
       isCashJob && paymentStatus?.toUpperCase() == 'DISPUTED';
@@ -286,6 +291,10 @@ class CustomerJobModel {
       categoryName: (json['category_name'] ?? json['categoryName'])?.toString(),
       subcategoryName: (json['subcategory_name'] ?? json['subcategoryName'])
           ?.toString(),
+
+      cashUnavailableReason:
+          (json['cash_unavailable_reason'] ?? json['cashUnavailableReason'])
+              ?.toString(),
     );
   }
 }

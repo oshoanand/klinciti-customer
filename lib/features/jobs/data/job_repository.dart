@@ -56,6 +56,7 @@ class JobRepository {
           : <String, dynamic>{};
 
       final rawList = (body['data'] as List<dynamic>?) ?? const [];
+
       final jobs = rawList
           .whereType()
           .map((e) => CustomerJobModel.fromJson(JsonMap.from(e)))

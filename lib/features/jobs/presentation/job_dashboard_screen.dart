@@ -6,6 +6,9 @@ import 'package:go_router/go_router.dart';
 import '../../../core/router/route_names.dart';
 import '../providers/job_provider.dart';
 
+import '../../auth/presentation/auth_bottom_sheet.dart';
+import '../../auth/providers/auth_provider.dart';
+
 class JobDashboardScreen extends ConsumerWidget {
   const JobDashboardScreen({super.key});
 
@@ -40,8 +43,19 @@ class JobDashboardScreen extends ConsumerWidget {
           ),
         ],
       ),
+
       floatingActionButton: FloatingActionButton.extended(
-        onPressed: () => context.push(AppRoutes.jobCreate),
+        heroTag: 'job_dashboard_create_fab',
+        onPressed: () async {
+          if (ref.read(requiresOAuthOnboardingProvider)) {
+            await showOAuthCompletionSheet(context);
+            if (!context.mounted || ref.read(requiresOAuthOnboardingProvider)) {
+              return;
+            }
+          }
+          if (!context.mounted) return;
+          context.push(AppRoutes.createJob);
+        },
         backgroundColor: const Color(0xFF0F172A),
         foregroundColor: Colors.white,
         elevation: 4,

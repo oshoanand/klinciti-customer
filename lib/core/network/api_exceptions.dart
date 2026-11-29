@@ -2,16 +2,58 @@ import 'package:dio/dio.dart';
 
 class ApiException implements Exception {
   static const String oauthOnboardingRequiredCode = 'OAUTH_ONBOARDING_REQUIRED';
+  static const String roleNotEnabledCode = 'ROLE_NOT_ENABLED';
+  static const String appContextMismatchCode = 'APP_CONTEXT_MISMATCH';
+  static const String existingAccountPasswordMismatchCode =
+      'EXISTING_ACCOUNT_PASSWORD_MISMATCH';
+  static const String userAlreadyExistsCode = 'USER_ALREADY_EXISTS';
+  static const String accountBlockedCode = 'ACCOUNT_BLOCKED';
+  static const String accountDeletedCode = 'ACCOUNT_DELETED';
+  static const String cashUnavailableCode = 'CASH_UNAVAILABLE';
 
   final String message;
   final int? statusCode;
   final String? code;
   final int? retryAfter;
+  final Map<String, dynamic>? rawData;
 
-  ApiException(this.message, {this.statusCode, this.code, this.retryAfter});
+  ApiException(
+    this.message, {
+    this.statusCode,
+    this.code,
+    this.retryAfter,
+    this.rawData,
+  });
 
   bool get isOAuthOnboardingRequired =>
       statusCode == 403 && code == oauthOnboardingRequiredCode;
+
+  bool get isRoleNotEnabled => statusCode == 403 && code == roleNotEnabledCode;
+
+  bool get isAppContextMismatch =>
+      statusCode == 403 && code == appContextMismatchCode;
+
+  bool get isExistingAccountPasswordMismatch =>
+      statusCode == 409 && code == existingAccountPasswordMismatchCode;
+
+  bool get isUserAlreadyExists =>
+      statusCode == 409 && code == userAlreadyExistsCode;
+
+  bool get isAccountBlocked => statusCode == 403 && code == accountBlockedCode;
+
+  bool get isAccountDeleted => statusCode == 403 && code == accountDeletedCode;
+
+  bool get isCashUnavailable =>
+      statusCode == 403 && code == cashUnavailableCode;
+
+  /// Target role returned on `403 ROLE_NOT_ENABLED` ('CUSTOMER' | 'WORKER')
+  String? get targetRole => rawData?['targetRole']?.toString().trim();
+
+  /// Missing fields returned on `403 OAUTH_ONBOARDING_REQUIRED`
+  Map<String, dynamic>? get missingFields {
+    final missing = rawData?['missing'];
+    return missing is Map ? Map<String, dynamic>.from(missing) : null;
+  }
 
   factory ApiException.fromDioException(dynamic error) {
     if (error is ApiException) return error;
@@ -22,23 +64,25 @@ class ApiException implements Exception {
 
       if (rawData is Map) {
         final data = Map<String, dynamic>.from(rawData);
-        final code = data['code']?.toString().trim();
+        final rawCode = data['code']?.toString().trim();
+        final code = (rawCode != null && rawCode.isNotEmpty) ? rawCode : null;
         final retryAfter = data['retryAfter'] is num
             ? (data['retryAfter'] as num).toInt()
             : int.tryParse(data['retryAfter']?.toString() ?? '');
 
         final extractedMessage = _extractServerMessage(data);
-        if (extractedMessage != null) {
+        if (extractedMessage != null || code != null) {
           return ApiException(
-            extractedMessage,
+            extractedMessage ??
+                'Упс! Что-то пошло не так. Повторите попытку позже.',
             statusCode: statusCode,
-            code: (code != null && code.isNotEmpty) ? code : null,
+            code: code,
             retryAfter: retryAfter,
+            rawData: data,
           );
         }
       }
 
-      // Handle network timeouts, offline states, and cancelled requests
       switch (error.type) {
         case DioExceptionType.connectionTimeout:
         case DioExceptionType.sendTimeout:
@@ -56,7 +100,6 @@ class ApiException implements Exception {
             statusCode: statusCode,
           );
         default:
-          // Covers badResponse, transformTimeout, unknown, and any future Dio types
           return ApiException(
             'Упс! Что-то пошло не так. Повторите попытку позже.',
             statusCode: statusCode,

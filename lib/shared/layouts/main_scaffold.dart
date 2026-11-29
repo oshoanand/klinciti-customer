@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter_lucide/flutter_lucide.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -20,31 +21,72 @@ class MainScaffold extends ConsumerStatefulWidget {
 class _MainScaffoldState extends ConsumerState<MainScaffold> {
   final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
   bool _isDrawerOpen = false;
+  bool _isHandlingTabTap = false;
+
+  void _unfocusActiveInput() {
+    FocusManager.instance.primaryFocus?.unfocus();
+  }
+
+  void _setDrawerStateSafely(bool isOpened) {
+    if (!mounted || _isDrawerOpen == isOpened) return;
+
+    final phase = SchedulerBinding.instance.schedulerPhase;
+    if (phase == SchedulerPhase.persistentCallbacks ||
+        phase == SchedulerPhase.midFrameMicrotasks) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _isDrawerOpen != isOpened) {
+          setState(() => _isDrawerOpen = isOpened);
+        }
+      });
+    } else {
+      setState(() => _isDrawerOpen = isOpened);
+    }
+  }
 
   Future<void> _onTabClick(int index) async {
+    if (_isHandlingTabTap) return;
+
+    // Release any active Chat TextField/IME focus before switching branch or opening drawer
+    _unfocusActiveInput();
+
     if (index == 3) {
       _scaffoldKey.currentState?.openDrawer();
       return;
     }
 
-    // 1. Require authentication for Create Job (1) and Chat (2)
-    if (index == 1 || index == 2) {
-      if (!ref.read(isAuthenticatedProvider)) {
-        await showAuthBottomSheet(context);
-        if (!mounted || !ref.read(isAuthenticatedProvider)) return;
+    // Close drawer cleanly if switching tabs while it is open
+    if (_scaffoldKey.currentState?.isDrawerOpen ?? false) {
+      _scaffoldKey.currentState?.closeDrawer();
+    }
+
+    final branchCount = widget.navigationShell.route.branches.length;
+    if (index < 0 || index >= branchCount) return;
+
+    _isHandlingTabTap = true;
+    try {
+      // 1. Require authentication for Create Job (1) and Chat (2)
+      if (index == 1 || index == 2) {
+        if (!ref.read(isAuthenticatedProvider)) {
+          await showAuthBottomSheet(context);
+          if (!mounted || !ref.read(isAuthenticatedProvider)) return;
+        }
       }
-    }
 
-    // 2. Require verified phone & terms before opening Create Job (1)
-    if (index == 1 && ref.read(requiresOAuthOnboardingProvider)) {
-      await showOAuthCompletionSheet(context);
-      if (!mounted || ref.read(requiresOAuthOnboardingProvider)) return;
-    }
+      // 2. Require verified phone & terms before opening Create Job (1)
+      if (index == 1 && ref.read(requiresOAuthOnboardingProvider)) {
+        await showOAuthCompletionSheet(context);
+        if (!mounted || ref.read(requiresOAuthOnboardingProvider)) return;
+      }
 
-    widget.navigationShell.goBranch(
-      index,
-      initialLocation: index == widget.navigationShell.currentIndex,
-    );
+      if (!mounted) return;
+
+      widget.navigationShell.goBranch(
+        index,
+        initialLocation: index == widget.navigationShell.currentIndex,
+      );
+    } finally {
+      _isHandlingTabTap = false;
+    }
   }
 
   @override
@@ -58,11 +100,12 @@ class _MainScaffoldState extends ConsumerState<MainScaffold> {
         ? ref.watch(totalUnreadChatCountProvider)
         : 0;
 
-    // PopScope closes an open drawer first, then routes back to Home before exiting
     return PopScope(
       canPop: currentIndex == 0 && !_isDrawerOpen,
       onPopInvokedWithResult: (didPop, result) {
         if (didPop) return;
+        _unfocusActiveInput();
+
         if (_isDrawerOpen ||
             (_scaffoldKey.currentState?.isDrawerOpen ?? false)) {
           _scaffoldKey.currentState?.closeDrawer();
@@ -75,11 +118,7 @@ class _MainScaffoldState extends ConsumerState<MainScaffold> {
       child: Scaffold(
         key: _scaffoldKey,
         drawer: const ProfileDrawer(),
-        onDrawerChanged: (isOpened) {
-          if (_isDrawerOpen != isOpened) {
-            setState(() => _isDrawerOpen = isOpened);
-          }
-        },
+        onDrawerChanged: _setDrawerStateSafely,
         body: widget.navigationShell,
         extendBody: true,
         bottomNavigationBar: Container(
@@ -107,7 +146,7 @@ class _MainScaffoldState extends ConsumerState<MainScaffold> {
                   child: _NavItem(
                     icon: LucideIcons.house,
                     label: 'Главная',
-                    isSelected: currentIndex == 0,
+                    isSelected: currentIndex == 0 && !_isDrawerOpen,
                     onTap: () => _onTabClick(0),
                   ),
                 ),
@@ -115,7 +154,7 @@ class _MainScaffoldState extends ConsumerState<MainScaffold> {
                   child: _NavItem(
                     icon: LucideIcons.plus,
                     label: 'Создать',
-                    isSelected: currentIndex == 1,
+                    isSelected: currentIndex == 1 && !_isDrawerOpen,
                     onTap: () => _onTabClick(1),
                   ),
                 ),
@@ -123,7 +162,7 @@ class _MainScaffoldState extends ConsumerState<MainScaffold> {
                   child: _NavItem(
                     icon: LucideIcons.message_circle_more,
                     label: 'Чат',
-                    isSelected: currentIndex == 2,
+                    isSelected: currentIndex == 2 && !_isDrawerOpen,
                     badge: totalUnreadCount,
                     onTap: () => _onTabClick(2),
                   ),
@@ -260,8 +299,7 @@ class _NavItem extends StatelessWidget {
 }
 
 // =======================================================
-// ANIMATED TAB STACK
-// (Use this inside your GoRouter navigatorContainerBuilder)
+// ANIMATED TAB STACK (Safe for StatefulShellRoute branches)
 // =======================================================
 class FadeIndexedStack extends StatefulWidget {
   final int index;
@@ -286,7 +324,6 @@ class _FadeIndexedStackState extends State<FadeIndexedStack>
   @override
   void initState() {
     super.initState();
-    // Start fully visible so cold start does not flash blank
     _controller = AnimationController(
       vsync: this,
       duration: widget.duration,
@@ -313,9 +350,27 @@ class _FadeIndexedStackState extends State<FadeIndexedStack>
 
   @override
   Widget build(BuildContext context) {
+    if (widget.children.isEmpty) {
+      return const SizedBox.shrink();
+    }
+
+    final safeIndex = widget.index.clamp(0, widget.children.length - 1);
+
     return FadeTransition(
       opacity: _controller,
-      child: IndexedStack(index: widget.index, children: widget.children),
+      child: IndexedStack(
+        index: safeIndex,
+        children: List<Widget>.generate(widget.children.length, (i) {
+          final isActive = i == safeIndex;
+          return TickerMode(
+            enabled: isActive,
+            child: ExcludeFocus(
+              excluding: !isActive,
+              child: widget.children[i],
+            ),
+          );
+        }),
+      ),
     );
   }
 }

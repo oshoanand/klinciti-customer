@@ -23,9 +23,32 @@ class JobDetailScreen extends ConsumerStatefulWidget {
   ConsumerState<JobDetailScreen> createState() => _JobDetailScreenState();
 }
 
-class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
+class _JobDetailScreenState extends ConsumerState<JobDetailScreen>
+    with WidgetsBindingObserver {
   SelectedPaymentOption? _selectedPaymentOption;
   bool _isProcessingCheckout = false;
+  bool _awaitingBrowserPayment = false;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  /// Auto-refresh when customer returns from external T-Bank checkout browser
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && _awaitingBrowserPayment) {
+      _awaitingBrowserPayment = false;
+      _refreshJobAndLists();
+    }
+  }
 
   // ==========================================
   // HARDWARE & NAVIGATION ACTIONS
@@ -42,8 +65,25 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
   void _refreshJobAndLists() {
     ref.invalidate(customerJobDetailProvider(widget.jobId));
     ref.invalidate(customerJobStatsProvider);
-    ref.invalidate(customerJobsListProvider('ALL'));
-    ref.invalidate(customerJobsListProvider('COMPLETED'));
+    ref.invalidate(customerPaymentPreferencesProvider);
+    for (final status in const [
+      'ALL',
+      'COMPLETED',
+      'PAYMENT_PENDING',
+      'PAID',
+      'DISPUTED',
+    ]) {
+      ref.invalidate(customerJobsListProvider(status));
+    }
+  }
+
+  Future<void> _safeRefresh() async {
+    _refreshJobAndLists();
+    try {
+      await ref.read(customerJobDetailProvider(widget.jobId).future);
+    } catch (_) {
+      // Error UI is rendered by jobAsync.when
+    }
   }
 
   Future<void> _callWorker(String? mobile) async {
@@ -92,7 +132,7 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
   }
 
   void _openPhotoViewer(String title, String imageUrl) {
-    Navigator.of(context).push(
+    Navigator.of(context, rootNavigator: true).push(
       MaterialPageRoute(
         fullscreenDialog: true,
         builder: (_) => _FullScreenPhotoViewer(title: title, url: imageUrl),
@@ -107,8 +147,11 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
   Future<void> _handleCheckoutSubmit(CustomerJobModel job) async {
     if (_isProcessingCheckout) return;
 
-    final option =
+    final rawOption =
         _selectedPaymentOption ?? const SelectedPaymentOption.newCard();
+    final option = (rawOption.isCash && !job.workerCanAcceptCash)
+        ? const SelectedPaymentOption.newCard()
+        : rawOption;
 
     setState(() => _isProcessingCheckout = true);
     try {
@@ -120,7 +163,7 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
             content: Text(
-              'Выбрана оплата наличными. Передайте сумму мастеру и подтвердите оплату.',
+              'Выбрана оплата наличными. Передайте сумму мастеру — после его подтверждения вы сможете закрыть оплату.',
             ),
             backgroundColor: Color(0xFF059669),
           ),
@@ -131,6 +174,14 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
       }
     } on ApiException catch (e) {
       if (mounted) {
+        if (option.isCash) {
+          // Worker may have hit debt cap or cash disabled — reset to card and refresh
+          setState(
+            () =>
+                _selectedPaymentOption = const SelectedPaymentOption.newCard(),
+          );
+          _refreshJobAndLists();
+        }
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text(e.message), backgroundColor: Colors.red),
         );
@@ -162,70 +213,16 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
       throw ApiException('Некорректная ссылка на оплату');
     }
 
+    _awaitingBrowserPayment = true;
     await launchUrl(uri, mode: LaunchMode.externalApplication);
   }
 
   Future<void> _showDisputeDialog(CustomerJobModel job) async {
-    final controller = TextEditingController();
-    final formKey = GlobalKey<FormState>();
-
     final reason = await showDialog<String>(
       context: context,
-      builder: (dialogCtx) => AlertDialog(
-        title: const Text('Открыть спор по заказу'),
-        content: Form(
-          key: formKey,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text(
-                'Опишите проблему с выполненной работой. Администратор свяжется с вами для урегулирования:',
-                style: TextStyle(fontSize: 13, color: Colors.grey),
-              ),
-              const SizedBox(height: 12),
-              TextFormField(
-                controller: controller,
-                autofocus: true,
-                maxLines: 4,
-                minLines: 3,
-                decoration: InputDecoration(
-                  hintText: 'Например: Работа выполнена не полностью...',
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                ),
-                validator: (val) {
-                  if (val == null || val.trim().length < 5) {
-                    return 'Укажите причину (минимум 5 символов)';
-                  }
-                  return null;
-                },
-              ),
-            ],
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogCtx),
-            child: const Text('Отмена'),
-          ),
-          ElevatedButton(
-            style: ElevatedButton.styleFrom(
-              backgroundColor: Colors.deepOrange,
-              foregroundColor: Colors.white,
-            ),
-            onPressed: () {
-              if (!formKey.currentState!.validate()) return;
-              Navigator.pop(dialogCtx, controller.text.trim());
-            },
-            child: const Text('Открыть спор'),
-          ),
-        ],
-      ),
+      builder: (_) => const _DisputeReasonDialog(),
     );
 
-    controller.dispose();
     if (reason == null || !mounted) return;
 
     try {
@@ -248,7 +245,7 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
   }
 
   void _showCancelDialog(CustomerJobModel job) {
-    showDialog(
+    showDialog<void>(
       context: context,
       builder: (dialogCtx) => AlertDialog(
         title: const Text('Отменить заявку?'),
@@ -296,7 +293,8 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
   }
 
   bool _shouldShowCashConfirmationCard(CustomerJobModel job) {
-    if (job.status != 'COMPLETED' || !job.isCashJob) return false;
+    if (!job.isCashJob) return false;
+    if (job.status != 'COMPLETED' && job.status != 'DISPUTED') return false;
     final p = job.paymentStatus?.toUpperCase();
     return p == 'CASH_DUE' || p == 'CASH_CONFIRMED' || p == 'DISPUTED';
   }
@@ -361,10 +359,7 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
               size: 18,
               color: Color(0xFF0F172A),
             ),
-            onPressed: () {
-              ref.invalidate(customerJobDetailProvider(widget.jobId));
-              ref.invalidate(customerPaymentPreferencesProvider);
-            },
+            onPressed: _refreshJobAndLists,
           ),
         ],
       ),
@@ -385,7 +380,9 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
                 ),
                 const SizedBox(height: 12),
                 Text(
-                  'Ошибка загрузки заказа: $err',
+                  err is ApiException
+                      ? err.message
+                      : 'Ошибка загрузки заказа: $err',
                   textAlign: TextAlign.center,
                 ),
                 const SizedBox(height: 14),
@@ -404,13 +401,7 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
             Expanded(
               child: RefreshIndicator(
                 color: const Color(0xFF0F172A),
-                onRefresh: () async {
-                  ref.invalidate(customerJobDetailProvider(widget.jobId));
-                  ref.invalidate(customerPaymentPreferencesProvider);
-                  await ref.read(
-                    customerJobDetailProvider(widget.jobId).future,
-                  );
-                },
+                onRefresh: _safeRefresh,
                 child: ListView(
                   physics: const AlwaysScrollableScrollPhysics(),
                   padding: const EdgeInsets.all(20),
@@ -418,21 +409,26 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
                     // 1. Status & Budget Banner
                     _buildStatusBanner(job),
 
-                    // 2A. Post-Completion Checkout Selector (default from Способы оплаты + linked cards + cash)
+                    // 2A. Post-Completion Checkout Selector
                     if (_shouldShowPostCompletionCheckout(job)) ...[
                       const SizedBox(height: 16),
                       _buildCheckoutCard(job, isMutating),
                     ],
 
-                    // 2B. Cash Confirmation / Dispute Card (after customer selected CASH)
+                    // 2B. Cash Confirmation / Waiting / Dispute Card
                     if (_shouldShowCashConfirmationCard(job)) ...[
                       const SizedBox(height: 16),
-                      CustomerCashConfirmationCard(
-                        jobId: job.id,
-                        paymentStatus: job.paymentStatus ?? 'CASH_DUE',
-                        totalAmountKopeks: job.effectiveAmountKopeks,
-                        onStatusUpdated: _refreshJobAndLists,
-                      ),
+                      if (job.isCashConfirmationPending &&
+                          !job.isWorkerCashConfirmed)
+                        _buildWaitingForWorkerCashCard(job, isMutating)
+                      else
+                        CustomerCashConfirmationCard(
+                          jobId: job.id,
+                          paymentStatus: job.paymentStatus ?? 'CASH_DUE',
+                          totalAmountKopeks: job.effectiveAmountKopeks,
+                          onStatusUpdated: _refreshJobAndLists,
+                          cashDisputeReason: job.cashDisputeReason,
+                        ),
                     ],
 
                     const SizedBox(height: 16),
@@ -481,10 +477,112 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
   // SECTION BUILDERS
   // ==========================================
 
+  /// Shown after customer selects CASH, while waiting for worker to tap "Наличные получены"
+  Widget _buildWaitingForWorkerCashCard(CustomerJobModel job, bool isMutating) {
+    final amountText = formatRubFromKopeks(job.effectiveAmountKopeks);
+
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: const Color(0xFFBAE6FD), width: 1.5),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFE0F2FE),
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: const Icon(
+                  LucideIcons.clock,
+                  color: Color(0xFF0284C7),
+                  size: 20,
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      'Ожидаем подтверждения от мастера',
+                      style: TextStyle(
+                        fontSize: 15,
+                        fontWeight: FontWeight.w700,
+                        color: Color(0xFF0F172A),
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      'Сумма к передаче: $amountText',
+                      style: const TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w700,
+                        color: Color(0xFF0284C7),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          const Text(
+            'Передайте наличные мастеру. Как только мастер отметит получение денег в своем приложении, здесь появится кнопка финального подтверждения.',
+            style: TextStyle(
+              fontSize: 13,
+              color: Color(0xFF475569),
+              height: 1.4,
+            ),
+          ),
+          const SizedBox(height: 14),
+          Row(
+            children: [
+              Expanded(
+                child: OutlinedButton.icon(
+                  onPressed: isMutating ? null : _safeRefresh,
+                  icon: const Icon(LucideIcons.refresh_cw, size: 16),
+                  label: const Text('Проверить статус'),
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: const Color(0xFF0F172A),
+                    side: const BorderSide(color: Color(0xFFCBD5E1)),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 10),
+              OutlinedButton.icon(
+                onPressed: isMutating ? null : () => _showDisputeDialog(job),
+                icon: const Icon(LucideIcons.triangle_alert, size: 16),
+                label: const Text('Спор'),
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: Colors.deepOrange,
+                  side: const BorderSide(color: Colors.deepOrange),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildCheckoutCard(CustomerJobModel job, bool isMutating) {
     final amountText = formatRubFromKopeks(job.effectiveAmountKopeks);
     final selected = _selectedPaymentOption;
-    final isCashSelected = selected?.isCash ?? false;
+    final isCashSelected =
+        (selected?.isCash ?? false) && job.workerCanAcceptCash;
 
     return Container(
       padding: const EdgeInsets.all(16),
@@ -521,12 +619,47 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
           PaymentMethodSelector(
             totalAmountKopeks: job.effectiveAmountKopeks,
             workerCanAcceptCash: job.workerCanAcceptCash,
+            cashUnavailableReason: job.cashUnavailableReason,
             enabled: !isMutating,
             selectedOption: _selectedPaymentOption,
             onChanged: (option) {
               setState(() => _selectedPaymentOption = option);
             },
           ),
+          if (!job.workerCanAcceptCash &&
+              job.cashUnavailableReason != null &&
+              job.cashUnavailableReason!.trim().isNotEmpty) ...[
+            const SizedBox(height: 10),
+            Container(
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: const Color(0xFFFFFBEB),
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: const Color(0xFFFDE68A)),
+              ),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Icon(
+                    LucideIcons.info,
+                    size: 15,
+                    color: Color(0xFFD97706),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      job.cashUnavailableReason!,
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: Color(0xFF92400E),
+                        height: 1.35,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
           const SizedBox(height: 16),
           SizedBox(
             width: double.infinity,
@@ -594,8 +727,12 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
     } else if (_shouldShowCashConfirmationCard(job) && !job.isCashConfirmed) {
       color = const Color(0xFF0284C7);
       icon = LucideIcons.banknote;
-      title = 'Работа выполнена — оплата наличными';
-      subtitle = 'Передайте наличные мастеру и подтвердите оплату в карточке ниже или сообщите о проблеме.';
+      title = job.isWorkerCashConfirmed
+          ? 'Мастер подтвердил получение наличных'
+          : 'Работа выполнена — оплата наличными';
+      subtitle = job.isWorkerCashConfirmed
+          ? 'Подтвердите передачу наличных в карточке ниже или сообщите о проблеме.'
+          : 'Передайте наличные мастеру и дождитесь, пока он отметит получение в приложении.';
     } else if (job.isCashConfirmed) {
       color = Colors.teal;
       icon = LucideIcons.circle_check;
@@ -708,7 +845,8 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
     final budgetStr = job.budget > 0
         ? '${job.budget.toStringAsFixed(0)} ₽'
         : 'Договорная';
-    final String paymentLabel = job.status != 'COMPLETED'
+    final String paymentLabel =
+        (job.status != 'COMPLETED' && job.status != 'DISPUTED')
         ? 'Выбирается после выполнения'
         : (job.isCashJob ? 'Наличными мастеру' : 'Банковской картой онлайн');
 
@@ -1078,7 +1216,6 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
   }
 
   Widget _buildBottomActionBar(CustomerJobModel job, bool isMutating) {
-    // 1. COMPLETED + UNPAID (checkout card is inline above) -> Keep Dispute button accessible
     if (_shouldShowPostCompletionCheckout(job)) {
       return _bottomBarWrapper(
         child: SizedBox(
@@ -1103,7 +1240,6 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
       );
     }
 
-    // 2. ONGOING -> Allow customer to open a dispute if needed
     if (job.status == 'ONGOING') {
       return _bottomBarWrapper(
         child: SizedBox(
@@ -1128,7 +1264,6 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
       );
     }
 
-    // 3. PENDING -> Allow customer to edit or cancel the job
     if (job.status == 'PENDING') {
       return _bottomBarWrapper(
         child: Row(
@@ -1239,9 +1374,80 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
   }
 }
 
-// ==========================================
-// FULL-SCREEN ZOOMABLE PHOTO VIEWER
-// ==========================================
+class _DisputeReasonDialog extends StatefulWidget {
+  const _DisputeReasonDialog();
+
+  @override
+  State<_DisputeReasonDialog> createState() => _DisputeReasonDialogState();
+}
+
+class _DisputeReasonDialogState extends State<_DisputeReasonDialog> {
+  final _controller = TextEditingController();
+  final _formKey = GlobalKey<FormState>();
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Открыть спор по заказу'),
+      content: Form(
+        key: _formKey,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              'Опишите проблему с выполненной работой. Администратор свяжется с вами для урегулирования:',
+              style: TextStyle(fontSize: 13, color: Colors.grey),
+            ),
+            const SizedBox(height: 12),
+            TextFormField(
+              controller: _controller,
+              autofocus: true,
+              maxLines: 4,
+              minLines: 3,
+              decoration: InputDecoration(
+                hintText: 'Например: Работа выполнена не полностью...',
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(12),
+                ),
+              ),
+              validator: (val) {
+                if (val == null || val.trim().length < 5) {
+                  return 'Укажите причину (минимум 5 символов)';
+                }
+                return null;
+              },
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Отмена'),
+        ),
+        ElevatedButton(
+          style: ElevatedButton.styleFrom(
+            backgroundColor: Colors.deepOrange,
+            foregroundColor: Colors.white,
+          ),
+          onPressed: () {
+            if (!_formKey.currentState!.validate()) return;
+            Navigator.pop(context, _controller.text.trim());
+          },
+          child: const Text('Открыть спор'),
+        ),
+      ],
+    );
+  }
+}
+
 class _FullScreenPhotoViewer extends StatelessWidget {
   final String title;
   final String url;

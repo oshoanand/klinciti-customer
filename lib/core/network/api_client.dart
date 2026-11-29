@@ -5,6 +5,9 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 import 'api_exceptions.dart';
 
+/// App identity sent on every backend request (`X-App-Context` & auth payloads)
+const String kAppContext = 'CUSTOMER';
+
 /// Centralized secure storage keys
 abstract final class StorageKeys {
   static const String jwtToken = 'jwt_token';
@@ -20,7 +23,7 @@ final secureStorageProvider = Provider<FlutterSecureStorage>((ref) {
   );
 });
 
-/// Optional callback hook for syncing Riverpod auth state on 401
+/// Optional callback hook for syncing Riverpod auth state on 401 / session invalidation
 final onUnauthorizedProvider = StateProvider<VoidCallback?>((ref) => null);
 
 /// Optional callback hook for opening the OAuth completion sheet on 403
@@ -83,7 +86,7 @@ class ApiClient {
       ) {
     if (kDebugMode) {
       debugPrint(
-        '🌐 ApiClient baseUrl: $baseUrl '
+        '🌐 ApiClient [$kAppContext] baseUrl: $baseUrl '
         '(from env: ${_envBaseUrl.trim().isNotEmpty})',
       );
     }
@@ -91,7 +94,7 @@ class ApiClient {
     dio.interceptors.add(
       InterceptorsWrapper(
         // ==========================================
-        // 1. STRICT ORIGIN-SCOPED TOKEN INJECTION
+        // 1. STRICT ORIGIN-SCOPED TOKEN & APP-CONTEXT INJECTION
         // ==========================================
         onRequest: (options, handler) async {
           final isOurBackend = _isBackendUri(options.uri);
@@ -108,20 +111,22 @@ class ApiClient {
           }
 
           if (isOurBackend) {
+            options.headers['X-App-Context'] = kAppContext;
             final token = await getToken();
             if (token != null && token.isNotEmpty) {
               options.headers['Authorization'] = 'Bearer $token';
             }
           } else {
-            // Never forward backend JWTs to presigned MinIO/S3 or external hosts
+            // Never forward backend headers or JWTs to presigned MinIO/S3 hosts
             options.headers.remove('Authorization');
+            options.headers.remove('X-App-Context');
           }
 
           return handler.next(options);
         },
 
         // ==========================================
-        // 2. DEBOUNCED 401 & 403 OAUTH HANDLERS
+        // 2. DEBOUNCED 401 & 403 SESSION / OAUTH HANDLERS
         // ==========================================
         onError: (DioException error, handler) async {
           final isOurBackend = _isBackendUri(error.requestOptions.uri);
@@ -129,11 +134,21 @@ class ApiClient {
           final hadAuthHeader =
               error.requestOptions.headers['Authorization'] != null;
 
-          // A. 401 Session Expiration (debounced across parallel in-flight requests)
-          if (isOurBackend &&
+          final responseData = error.response?.data;
+          final errorCode = responseData is Map
+              ? responseData['code']?.toString().trim()
+              : null;
+
+          final shouldForceLogout =
+              isOurBackend &&
               hadAuthHeader &&
-              statusCode == 401 &&
-              !_isHandlingUnauthorized) {
+              (statusCode == 401 ||
+                  (statusCode == 403 &&
+                      (errorCode == ApiException.appContextMismatchCode ||
+                          errorCode == ApiException.accountDeletedCode)));
+
+          // A. 401 Session Expiration or App-Context Mismatch (debounced)
+          if (shouldForceLogout && !_isHandlingUnauthorized) {
             _isHandlingUnauthorized = true;
             try {
               await clearSession();
@@ -146,11 +161,6 @@ class ApiClient {
           }
 
           // B. 403 OAuth Onboarding Required (preserves JWT so user can verify phone)
-          final responseData = error.response?.data;
-          final errorCode = responseData is Map
-              ? responseData['code']?.toString()
-              : null;
-
           if (isOurBackend &&
               statusCode == 403 &&
               errorCode == ApiException.oauthOnboardingRequiredCode &&

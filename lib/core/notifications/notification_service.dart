@@ -18,7 +18,7 @@ import '../socket/socket_service.dart';
 
 @pragma('vm:entry-point')
 Future<void> firebaseMessagingBackgroundHandler(RemoteMessage message) async {
-  log('Background FCM received: ${message.messageId}');
+  log('Background Customer FCM received: ${message.messageId}');
 }
 
 final notificationServiceProvider = Provider<NotificationService>((ref) {
@@ -33,6 +33,7 @@ final notificationServiceProvider = Provider<NotificationService>((ref) {
 });
 
 class NotificationService {
+  static const String _appContext = kAppContext; // 'CUSTOMER'
   static const String _androidChannelId = 'klinciti_high_priority';
   static const Duration _dedupeWindow = Duration(seconds: 60);
 
@@ -79,7 +80,26 @@ class NotificationService {
     // 2. Listen to Socket.io notifications regardless of FCM permission state
     _socketService.listen('notification', _handleSocketMessage);
 
-    // 3. Request OS push permission
+    // 3. Bind background/terminated tap handlers unconditionally
+    _onMessageOpenedSub = FirebaseMessaging.onMessageOpenedApp.listen((msg) {
+      if (!_matchesCustomerContext(msg.data)) return;
+      _routeFromData(msg.data);
+    });
+
+    final initialMessage = await _fcm.getInitialMessage();
+    if (initialMessage != null &&
+        _matchesCustomerContext(initialMessage.data)) {
+      Future.delayed(
+        const Duration(milliseconds: 500),
+        () => _routeFromData(initialMessage.data),
+      );
+    }
+
+    if (!kIsWeb) {
+      FirebaseMessaging.onBackgroundMessage(firebaseMessagingBackgroundHandler);
+    }
+
+    // 4. Request OS push permission
     final settings = await _fcm.requestPermission(
       alert: true,
       badge: true,
@@ -98,13 +118,22 @@ class NotificationService {
         );
       }
 
-      // Clean up legacy mistaken worker topic subscription if present on existing installs
-      unawaited(
-        _fcm.unsubscribeFromTopic('kilinciti_workers_topic').catchError((_) {}),
-      );
+      // Clean up legacy mistaken worker topic subscriptions if present on existing installs
+      if (!kIsWeb) {
+        unawaited(
+          Future.wait([
+            _fcm
+                .unsubscribeFromTopic('kilinciti_workers_topic')
+                .catchError((_) {}),
+            _fcm
+                .unsubscribeFromTopic('klinciti_workers_topic')
+                .catchError((_) {}),
+          ]),
+        );
+      }
 
       final token = await _fcm.getToken();
-      if (token != null) {
+      if (token != null && token.isNotEmpty) {
         await _registerDeviceToken(token);
       }
 
@@ -115,20 +144,6 @@ class NotificationService {
       _onMessageSub = FirebaseMessaging.onMessage.listen(
         _handleFcmForegroundMessage,
       );
-
-      FirebaseMessaging.onBackgroundMessage(firebaseMessagingBackgroundHandler);
-
-      _onMessageOpenedSub = FirebaseMessaging.onMessageOpenedApp.listen(
-        (msg) => _routeFromData(msg.data),
-      );
-
-      final initialMessage = await _fcm.getInitialMessage();
-      if (initialMessage != null) {
-        Future.delayed(
-          const Duration(milliseconds: 500),
-          () => _routeFromData(initialMessage.data),
-        );
-      }
     }
   }
 
@@ -161,12 +176,22 @@ class NotificationService {
     _isLocalPluginReady = true;
   }
 
+  /// Accepts notifications targeted to CUSTOMER or unscoped broadcasts (null/empty).
+  bool _matchesCustomerContext(Map<String, dynamic> data) {
+    final raw = (data['appContext'] ?? data['app_context'])
+        ?.toString()
+        .trim()
+        .toUpperCase();
+    if (raw == null || raw.isEmpty) return true;
+    return raw == _appContext;
+  }
+
   // ==============================================================
   // AUTH BRIDGES
   // ==============================================================
 
   /// Call immediately after login/registration so the backend binds this device token
-  /// exclusively to the new user and manages Firebase topic subscriptions server-side.
+  /// exclusively to the new user under `CUSTOMER` appContext and manages topics server-side.
   Future<void> registerTokenAfterLogin() async {
     try {
       final fcmToken = await _fcm.getToken();
@@ -174,12 +199,12 @@ class NotificationService {
         await _registerDeviceToken(fcmToken, forceRegister: true);
       }
     } catch (e) {
-      log('❌ Failed to register token after login: $e');
+      log('❌ Failed to register customer FCM token after login: $e');
     }
   }
 
   /// Call BEFORE clearing the JWT on logout so the backend removes the token
-  /// and unsubscribes all user/role topics via the Redis Stream consumer.
+  /// strictly for the `CUSTOMER` app context and unsubscribes topics via Redis Stream.
   Future<void> unregisterTokenOnLogout() async {
     try {
       final fcmToken = await _fcm.getToken();
@@ -190,27 +215,42 @@ class NotificationService {
         },
       );
       _recentNotificationIds.clear();
-      log('✅ FCM token unregistered on logout');
+      log('✅ Customer FCM token unregistered on logout');
     } catch (e) {
-      log('⚠️ Failed to unregister FCM token on logout: $e');
+      log('⚠️ Failed to unregister customer FCM token on logout: $e');
     }
   }
 
-  /// Kept as safe no-op compatibility wrappers while backend Redis Stream consumer
-  /// manages all role and personal phone topics via Firebase Admin SDK.
+  /// Compatibility wrapper while backend Redis Stream consumer manages role & phone topics.
   Future<void> subscribeToUserTopics(String? mobile) async {
+    if (kIsWeb) return;
     try {
-      await _fcm.unsubscribeFromTopic('kilinciti_workers_topic');
+      await Future.wait([
+        _fcm.unsubscribeFromTopic('kilinciti_workers_topic'),
+        _fcm.unsubscribeFromTopic('klinciti_workers_topic'),
+      ]);
     } catch (_) {}
   }
 
   Future<void> unsubscribeFromTopics(String? mobile) async {
+    if (kIsWeb) return;
     try {
-      await _fcm.unsubscribeFromTopic('kilinciti_workers_topic');
-      final userTopic = _buildMobileTopic(mobile);
-      if (userTopic.isNotEmpty) {
-        await _fcm.unsubscribeFromTopic(userTopic);
+      final topics = <String>[
+        'kilinciti_workers_topic',
+        'klinciti_workers_topic',
+        'kilinciti_customers_topic',
+        'klinciti_customers_topic',
+      ];
+
+      final legacyTopic = _buildMobileTopic(mobile);
+      if (legacyTopic.isNotEmpty) {
+        topics.add(legacyTopic);
+        topics.add('${legacyTopic}_${_appContext.toLowerCase()}');
       }
+
+      await Future.wait(
+        topics.map((t) => _fcm.unsubscribeFromTopic(t).catchError((_) {})),
+      );
     } catch (_) {}
   }
 
@@ -235,6 +275,7 @@ class NotificationService {
     required Map<String, dynamic> payloadData,
   }) {
     if (!_isLocalPluginReady) return;
+    if (!_matchesCustomerContext(payloadData)) return;
 
     final now = DateTime.now();
     _recentNotificationIds.removeWhere(
@@ -314,22 +355,26 @@ class NotificationService {
     bool forceRegister = false,
   }) async {
     try {
-      final token = await _apiClient.storage.read(key: 'jwt_token');
-      if (!forceRegister && (token == null || token.isEmpty)) return;
+      final jwt = await _apiClient.getToken();
+      if (jwt == null || jwt.isEmpty) return;
 
-      final String deviceType = (!kIsWeb && Platform.isIOS) ? 'IOS' : 'ANDROID';
+      final String deviceType = kIsWeb
+          ? 'WEB'
+          : (Platform.isIOS ? 'IOS' : 'ANDROID');
+
       await _apiClient.dio.post(
         '/fcm/save-fcm',
         data: {'fcmToken': fcmToken, 'deviceType': deviceType},
       );
-      log('✅ FCM Token registered ($deviceType)');
+      log('✅ Customer FCM Token registered ($deviceType)');
     } catch (e) {
-      log('❌ FCM Token registration failed: $e');
+      log('❌ Customer FCM Token registration failed: $e');
     }
   }
 
   void _handleFcmForegroundMessage(RemoteMessage message) {
     final data = Map<String, dynamic>.from(message.data);
+    if (!_matchesCustomerContext(data)) return;
 
     final String? title =
         message.notification?.title ?? data['title']?.toString();
@@ -375,6 +420,8 @@ class NotificationService {
       final Map<String, dynamic> mergedPayload = {
         if (data['notificationId'] != null)
           'notificationId': data['notificationId'],
+        if (data['appContext'] != null) 'appContext': data['appContext'],
+        if (data['app_context'] != null) 'app_context': data['app_context'],
         if (data['type'] != null) 'type': data['type'],
         if (data['sessionId'] != null) 'sessionId': data['sessionId'],
         if (data['partnerId'] != null) 'partnerId': data['partnerId'],
@@ -382,6 +429,8 @@ class NotificationService {
         if (data['url'] != null) 'url': data['url'],
         ...nestedData,
       };
+
+      if (!_matchesCustomerContext(mergedPayload)) return;
 
       // Prioritize shared `notificationId` so it matches FCM
       final String uniqueId =
@@ -407,7 +456,7 @@ class NotificationService {
         payloadData: mergedPayload,
       );
     } catch (e) {
-      log('❌ Socket Payload Parse Error: $e');
+      log('❌ Customer Socket Payload Parse Error: $e');
     }
   }
 
@@ -417,10 +466,12 @@ class NotificationService {
       try {
         final decoded = jsonDecode(rawPayload);
         if (decoded is Map) {
-          _routeFromData(Map<String, dynamic>.from(decoded));
+          final map = Map<String, dynamic>.from(decoded);
+          if (!_matchesCustomerContext(map)) return;
+          _routeFromData(map);
         }
       } catch (e) {
-        log('❌ Notification tap payload decode error: $e');
+        log('❌ Customer notification tap payload decode error: $e');
       }
     }
   }
@@ -470,9 +521,31 @@ class NotificationService {
       return;
     }
 
-    // 4. Parse backend `url` field (e.g. `/chat/:sessionId/:partnerId`)
+    // 4. Parse backend `url` field (e.g. `/chat/:sessionId/:partnerId`, `/jobs/:jobId`)
     if (rawUrl != null && rawUrl.trim().isNotEmpty) {
       final cleanUrl = rawUrl.trim();
+      if (cleanUrl.startsWith('/jobs/detail/')) {
+        final parsedJobId = cleanUrl
+            .replaceFirst('/jobs/detail/', '')
+            .split('/')
+            .first;
+        if (parsedJobId.isNotEmpty) {
+          context.push('${AppRoutes.jobDetail}/$parsedJobId');
+          return;
+        }
+      }
+      if (cleanUrl.startsWith('/jobs/')) {
+        final parsedJobId = cleanUrl
+            .replaceFirst('/jobs/', '')
+            .split('/')
+            .first;
+        if (parsedJobId.isNotEmpty &&
+            parsedJobId != 'detail' &&
+            parsedJobId != 'list') {
+          context.push('${AppRoutes.jobDetail}/$parsedJobId');
+          return;
+        }
+      }
       if (cleanUrl.startsWith('/chat/')) {
         final parts = cleanUrl.split('/').where((s) => s.isNotEmpty).toList();
         if (parts.length >= 2) {
@@ -490,8 +563,10 @@ class NotificationService {
       }
       if (cleanUrl.startsWith('/chat-detail/')) {
         final parsedSessionId = cleanUrl.replaceFirst('/chat-detail/', '');
-        context.push('${AppRoutes.chatDetail}/$parsedSessionId');
-        return;
+        if (parsedSessionId.isNotEmpty) {
+          context.push('${AppRoutes.chatDetail}/$parsedSessionId');
+          return;
+        }
       }
     }
 

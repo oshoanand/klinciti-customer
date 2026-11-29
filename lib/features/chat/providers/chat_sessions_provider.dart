@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_ringtone_player/flutter_ringtone_player.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -16,36 +18,63 @@ final chatSessionsProvider =
 
 /// Total unread messages count across all chat sessions
 final totalUnreadChatCountProvider = Provider<int>((ref) {
+  final isAuthenticated = ref.watch(isAuthenticatedProvider);
+  if (!isAuthenticated) return 0;
+
   final sessions = ref.watch(chatSessionsProvider).valueOrNull ?? const [];
   return sessions.fold<int>(0, (sum, s) => sum + s.unreadCount);
 });
 
 class ChatSessionsNotifier extends AsyncNotifier<List<ChatSessionModel>> {
-  late SocketService _socket;
+  SocketService? _socket;
+  String? _activeUserId;
+  int _buildGeneration = 0;
 
   @override
   Future<List<ChatSessionModel>> build() async {
-    _socket = ref.watch(socketServiceProvider);
+    final generation = ++_buildGeneration;
 
-    _socket.listen('receive_message', _onMessageReceived);
-    _socket.listen('messages_read_by_recipient', _onMessagesRead);
-    _socket.listen('read_status_synced', _onReadStatusSynced);
-    _socket.listen('user_status_changed', _onUserStatusChanged);
-    _socket.listen('user_presence', _onUserStatusChanged);
-    _socket.listen('user_typing', _onUserTyping);
-    _socket.listen('user_stopped_typing', _onUserStoppedTyping);
+    // Rebuilds automatically on logout, login, or account switch
+    final isAuthenticated = ref.watch(isAuthenticatedProvider);
+    final userId = ref.watch(
+      currentUserProvider.select((u) => u?['id']?.toString().trim()),
+    );
+    ref.watch(authSessionEpochProvider);
+
+    if (!isAuthenticated || userId == null || userId.isEmpty) {
+      _activeUserId = null;
+      _socket = null;
+      return const [];
+    }
+
+    _activeUserId = userId;
+    final socket = ref.watch(socketServiceProvider);
+    _socket = socket;
+
+    socket.listen('receive_message', _onMessageReceived);
+    socket.listen('messages_read_by_recipient', _onMessagesRead);
+    socket.listen('read_status_synced', _onReadStatusSynced);
+    socket.listen('user_status_changed', _onUserStatusChanged);
+    socket.listen('user_presence', _onUserStatusChanged);
+    socket.listen('user_typing', _onUserTyping);
+    socket.listen('user_stopped_typing', _onUserStoppedTyping);
 
     ref.onDispose(() {
-      _socket.stopListening('receive_message', _onMessageReceived);
-      _socket.stopListening('messages_read_by_recipient', _onMessagesRead);
-      _socket.stopListening('read_status_synced', _onReadStatusSynced);
-      _socket.stopListening('user_status_changed', _onUserStatusChanged);
-      _socket.stopListening('user_presence', _onUserStatusChanged);
-      _socket.stopListening('user_typing', _onUserTyping);
-      _socket.stopListening('user_stopped_typing', _onUserStoppedTyping);
+      _buildGeneration++;
+      socket.stopListening('receive_message', _onMessageReceived);
+      socket.stopListening('messages_read_by_recipient', _onMessagesRead);
+      socket.stopListening('read_status_synced', _onReadStatusSynced);
+      socket.stopListening('user_status_changed', _onUserStatusChanged);
+      socket.stopListening('user_presence', _onUserStatusChanged);
+      socket.stopListening('user_typing', _onUserTyping);
+      socket.stopListening('user_stopped_typing', _onUserStoppedTyping);
     });
 
-    return _fetchInitialSessions();
+    final sessions = await _fetchInitialSessions();
+    if (generation != _buildGeneration) {
+      return const [];
+    }
+    return sessions;
   }
 
   Future<List<ChatSessionModel>> _fetchInitialSessions() async {
@@ -78,9 +107,20 @@ class ChatSessionsNotifier extends AsyncNotifier<List<ChatSessionModel>> {
     return copy;
   }
 
-  Future<void> refresh() async {
-    state = const AsyncValue.loading();
-    state = await AsyncValue.guard(() => _fetchInitialSessions());
+  Future<void> refresh({bool showLoading = true}) async {
+    if (_activeUserId == null || _activeUserId!.isEmpty) {
+      state = const AsyncValue.data([]);
+      return;
+    }
+
+    final generation = _buildGeneration;
+    if (showLoading) {
+      state = const AsyncValue.loading();
+    }
+
+    final nextState = await AsyncValue.guard(() => _fetchInitialSessions());
+    if (generation != _buildGeneration) return;
+    state = nextState;
   }
 
   /// Immediately clears unread count locally when the user opens a session
@@ -126,6 +166,7 @@ class ChatSessionsNotifier extends AsyncNotifier<List<ChatSessionModel>> {
     String? fallbackName,
     String? fallbackAvatar,
   }) async {
+    final generation = _buildGeneration;
     final currentSessions = state.valueOrNull;
     if (currentSessions != null && partnerId != 'admin') {
       final existingIndex = currentSessions.indexWhere(
@@ -149,6 +190,10 @@ class ChatSessionsNotifier extends AsyncNotifier<List<ChatSessionModel>> {
       partnerAvatar: session.partnerAvatar ?? fallbackAvatar,
     );
 
+    if (generation != _buildGeneration) {
+      return enrichedSession;
+    }
+
     if (state.hasValue) {
       final list = [...state.value!];
       final idx = list.indexWhere(
@@ -163,7 +208,7 @@ class ChatSessionsNotifier extends AsyncNotifier<List<ChatSessionModel>> {
       }
       state = AsyncValue.data(_sortSessions(list));
     } else {
-      await refresh();
+      await refresh(showLoading: false);
     }
 
     return enrichedSession;
@@ -173,10 +218,10 @@ class ChatSessionsNotifier extends AsyncNotifier<List<ChatSessionModel>> {
   // INCOMING MESSAGES
   // ==========================================
   void _onMessageReceived(dynamic payload) {
-    if (!state.hasValue) return;
+    if (!state.hasValue || _activeUserId == null || payload is! Map) return;
 
     try {
-      final data = Map<String, dynamic>.from(payload as Map);
+      final data = Map<String, dynamic>.from(payload);
       final sessionId =
           data['chat_session_id']?.toString() ??
           data['chatSessionId']?.toString();
@@ -184,9 +229,7 @@ class ChatSessionsNotifier extends AsyncNotifier<List<ChatSessionModel>> {
       final senderId =
           data['sender_id']?.toString() ?? data['senderId']?.toString();
 
-      final currentUser = ref.read(currentUserProvider);
-      final currentUserId = currentUser?['id']?.toString();
-      final isMe = senderId == currentUserId;
+      final isMe = senderId == _activeUserId;
 
       final currentlyActiveSessionId = ref.read(activeChatSessionProvider);
       final isCurrentlyOpen =
@@ -249,7 +292,6 @@ class ChatSessionsNotifier extends AsyncNotifier<List<ChatSessionModel>> {
       }
 
       final currentSessions = state.value!;
-      // Match either by exact sessionId OR by virtual placeholder partnerId
       int index = currentSessions.indexWhere((s) => s.id == sessionId);
       if (index == -1 && !isMe && senderId != null) {
         index = currentSessions.indexWhere((s) => s.partnerId == senderId);
@@ -273,7 +315,7 @@ class ChatSessionsNotifier extends AsyncNotifier<List<ChatSessionModel>> {
 
         state = AsyncValue.data(_sortSessions(newList));
       } else {
-        refresh();
+        unawaited(refresh(showLoading: false));
       }
     } catch (_) {}
   }
@@ -281,10 +323,10 @@ class ChatSessionsNotifier extends AsyncNotifier<List<ChatSessionModel>> {
   void _onMessagesRead(dynamic payload) {}
 
   void _onReadStatusSynced(dynamic payload) {
-    if (!state.hasValue) return;
+    if (!state.hasValue || _activeUserId == null || payload is! Map) return;
 
     try {
-      final data = Map<String, dynamic>.from(payload as Map);
+      final data = Map<String, dynamic>.from(payload);
       final partnerId = data['partnerId']?.toString();
       final sessionId =
           data['chatSessionId']?.toString() ??
@@ -312,10 +354,10 @@ class ChatSessionsNotifier extends AsyncNotifier<List<ChatSessionModel>> {
   // REAL-TIME PRESENCE (Online / Offline / Last Seen)
   // ==========================================
   void _onUserStatusChanged(dynamic payload) {
-    if (!state.hasValue) return;
+    if (!state.hasValue || _activeUserId == null || payload is! Map) return;
 
     try {
-      final data = Map<String, dynamic>.from(payload as Map);
+      final data = Map<String, dynamic>.from(payload);
       final userId = data['userId']?.toString();
       final isOnline = data['isOnline'] == true;
       final lastSeen = data['lastSeen']?.toString();
@@ -350,10 +392,10 @@ class ChatSessionsNotifier extends AsyncNotifier<List<ChatSessionModel>> {
       _updateTypingState(payload, false);
 
   void _updateTypingState(dynamic payload, bool isTyping) {
-    if (!state.hasValue) return;
+    if (!state.hasValue || _activeUserId == null || payload is! Map) return;
 
     try {
-      final data = Map<String, dynamic>.from(payload as Map);
+      final data = Map<String, dynamic>.from(payload);
       final userId = data['userId']?.toString();
       if (userId == null) return;
 

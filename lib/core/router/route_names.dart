@@ -23,8 +23,11 @@ class AppRoutes {
   static const String jobDetailPattern = '/jobs/detail/:jobId';
 
   /// Job creation screen (supports optional ?categoryId=<uuid>)
-  static const String createJob = '/create-job';
-  static const String jobCreate = createJob;
+
+  static const String jobCreate =
+      '/jobs/create'; // Shell Tab 1 (use with context.go)
+  static const String createJob =
+      '/create-job'; // Full-screen push (use with context.push)
 
   /// Base path for editing a PENDING job (append '/$jobId')
   static const String editJob = '/edit-job';

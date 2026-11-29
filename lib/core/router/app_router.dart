@@ -127,26 +127,36 @@ final routerProvider = Provider<GoRouter>((ref) {
 
     // ==========================================
     // 2. GLOBAL REDIRECT LOGIC
+    // Runs synchronously once onboarding cache is loaded to prevent tab-switch stalls
     // ==========================================
-    redirect: (context, state) async {
+    redirect: (context, state) {
       final location = state.matchedLocation;
 
-      // 1. Force Onboarding for first-time users (cached in memory once true)
       if (!hasSeenOnboardingCache) {
-        final prefs = await SharedPreferences.getInstance();
-        hasSeenOnboardingCache = prefs.getBool('has_seen_onboarding') ?? false;
+        return SharedPreferences.getInstance().then((prefs) {
+          hasSeenOnboardingCache =
+              prefs.getBool('has_seen_onboarding') ?? false;
+
+          if (!hasSeenOnboardingCache && location != AppRoutes.onboarding) {
+            return AppRoutes.onboarding;
+          }
+          if (hasSeenOnboardingCache && location == AppRoutes.onboarding) {
+            return AppRoutes.home;
+          }
+
+          final isAuthenticated = ref.read(isAuthenticatedProvider);
+          if (!isAuthenticated && _isProtectedRoute(location)) {
+            return AppRoutes.home;
+          }
+
+          return null;
+        });
       }
 
-      if (!hasSeenOnboardingCache && location != AppRoutes.onboarding) {
-        return AppRoutes.onboarding;
-      }
-
-      // Prevent returning to onboarding once completed
-      if (hasSeenOnboardingCache && location == AppRoutes.onboarding) {
+      if (location == AppRoutes.onboarding) {
         return AppRoutes.home;
       }
 
-      // 2. Guard protected routes against unauthenticated deep links / push taps / 401 expiry
       final isAuthenticated = ref.read(isAuthenticatedProvider);
       if (!isAuthenticated && _isProtectedRoute(location)) {
         return AppRoutes.home;
@@ -248,6 +258,18 @@ final routerProvider = Provider<GoRouter>((ref) {
         parentNavigatorKey: rootNavigatorKey,
         builder: (context, state) => const JobDashboardScreen(),
       ),
+      // Full-screen Create Job route for context.push(AppRoutes.createJob)
+      // Keeps a distinct path from shell Tab 1 (AppRoutes.jobCreate)
+      GoRoute(
+        path: AppRoutes.createJob,
+        parentNavigatorKey: rootNavigatorKey,
+        builder: (context, state) {
+          final categoryId =
+              state.uri.queryParameters['categoryId'] ??
+              state.uri.queryParameters['category'];
+          return JobCreateScreen(initialCategory: categoryId);
+        },
+      ),
       GoRoute(
         path: AppRoutes.jobList,
         parentNavigatorKey: rootNavigatorKey,
@@ -309,9 +331,11 @@ final routerProvider = Provider<GoRouter>((ref) {
         parentNavigatorKey: rootNavigatorKey,
         builder: (context, state) {
           final sessionId = state.pathParameters['sessionId'] ?? '';
-          final partnerId = state.pathParameters['partnerId'] ?? '';
+          final partnerId =
+              state.pathParameters['partnerId'] ??
+              state.uri.queryParameters['partnerId'] ??
+              '';
 
-          // Safely extract optional UI fallbacks passed via context.push(..., extra: {...})
           final extra = state.extra is Map
               ? Map<String, dynamic>.from(state.extra as Map)
               : null;
@@ -328,17 +352,11 @@ final routerProvider = Provider<GoRouter>((ref) {
       ),
 
       // ==========================================
-      // SHELL ROUTE (With Bottom Nav, Drawer & Animated Tabs)
+      // SHELL ROUTE (Native IndexedStack — prevents FadeTransition saveLayer ANRs)
       // ==========================================
-      StatefulShellRoute(
+      StatefulShellRoute.indexedStack(
         builder: (context, state, navigationShell) {
           return MainScaffold(navigationShell: navigationShell);
-        },
-        navigatorContainerBuilder: (context, navigationShell, children) {
-          return FadeIndexedStack(
-            index: navigationShell.currentIndex,
-            children: children,
-          );
         },
         branches: [
           // TAB 0: Home (Главная)
@@ -357,7 +375,6 @@ final routerProvider = Provider<GoRouter>((ref) {
               GoRoute(
                 path: AppRoutes.jobCreate,
                 builder: (context, state) {
-                  // Support both ?categoryId= (new) and ?category= (legacy)
                   final categoryId =
                       state.uri.queryParameters['categoryId'] ??
                       state.uri.queryParameters['category'];
@@ -377,7 +394,7 @@ final routerProvider = Provider<GoRouter>((ref) {
             ],
           ),
 
-          // TAB 3: Profile (Профиль - Dummy branch, intercepted by MainScaffold Drawer)
+          // TAB 3: Profile (Dummy branch — intercepted by MainScaffold Drawer)
           StatefulShellBranch(
             routes: [
               GoRoute(

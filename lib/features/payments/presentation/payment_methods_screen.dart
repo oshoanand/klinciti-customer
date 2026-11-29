@@ -216,6 +216,7 @@ class _PaymentMethodsScreenState extends ConsumerState<PaymentMethodsScreen>
   @override
   Widget build(BuildContext context) {
     final prefsAsync = ref.watch(customerPaymentPreferencesProvider);
+    final bottomInset = MediaQuery.paddingOf(context).bottom;
 
     return Scaffold(
       backgroundColor: const Color(0xFFF8FAFC),
@@ -258,43 +259,47 @@ class _PaymentMethodsScreenState extends ConsumerState<PaymentMethodsScreen>
           loading: () => const Center(
             child: CircularProgressIndicator(color: Color(0xFF0F172A)),
           ),
-          error: (err, _) => Center(
-            child: Padding(
-              padding: const EdgeInsets.all(24),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  const Icon(
-                    LucideIcons.circle_alert,
-                    color: Colors.red,
-                    size: 40,
-                  ),
-                  const SizedBox(height: 12),
-                  Text(
-                    err is ApiException
-                        ? err.message
-                        : 'Не удалось загрузить способы оплаты',
-                    textAlign: TextAlign.center,
-                  ),
-                  const SizedBox(height: 14),
-                  FilledButton(
-                    style: FilledButton.styleFrom(
-                      backgroundColor: const Color(0xFF0F172A),
+          error: (err, _) => ListView(
+            physics: const AlwaysScrollableScrollPhysics(),
+            children: [
+              SizedBox(height: MediaQuery.sizeOf(context).height * 0.22),
+              Padding(
+                padding: const EdgeInsets.all(24),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Icon(
+                      LucideIcons.circle_alert,
+                      color: Colors.red,
+                      size: 40,
                     ),
-                    onPressed: () =>
-                        ref.invalidate(customerPaymentPreferencesProvider),
-                    child: const Text('Повторить'),
-                  ),
-                ],
+                    const SizedBox(height: 12),
+                    Text(
+                      err is ApiException
+                          ? err.message
+                          : 'Не удалось загрузить способы оплаты',
+                      textAlign: TextAlign.center,
+                    ),
+                    const SizedBox(height: 14),
+                    FilledButton(
+                      style: FilledButton.styleFrom(
+                        backgroundColor: const Color(0xFF0F172A),
+                      ),
+                      onPressed: () =>
+                          ref.invalidate(customerPaymentPreferencesProvider),
+                      child: const Text('Повторить'),
+                    ),
+                  ],
+                ),
               ),
-            ),
+            ],
           ),
           data: (prefs) {
             final isCashDefault = prefs.defaultPaymentMethod == 'CASH';
 
             return ListView(
               physics: const AlwaysScrollableScrollPhysics(),
-              padding: const EdgeInsets.all(16),
+              padding: EdgeInsets.fromLTRB(16, 16, 16, bottomInset + 24),
               children: [
                 // Info banner
                 Container(
@@ -372,8 +377,10 @@ class _PaymentMethodsScreenState extends ConsumerState<PaymentMethodsScreen>
                         badge: isSelected ? 'По умолчанию' : null,
                         selected: isSelected,
                         disabled: _isMutating,
-                        onTap: () =>
-                            _setDefault(method: 'CARD', savedCardId: card.id),
+                        onTap: () {
+                          if (isSelected) return;
+                          _setDefault(method: 'CARD', savedCardId: card.id);
+                        },
                         trailingAction: IconButton(
                           tooltip: 'Удалить карту',
                           onPressed: _isMutating
@@ -443,7 +450,10 @@ class _PaymentMethodsScreenState extends ConsumerState<PaymentMethodsScreen>
                   badge: isCashDefault ? 'По умолчанию' : null,
                   selected: isCashDefault,
                   disabled: _isMutating,
-                  onTap: () => _setDefault(method: 'CASH'),
+                  onTap: () {
+                    if (isCashDefault) return;
+                    _setDefault(method: 'CASH');
+                  },
                 ),
               ],
             );

@@ -11,12 +11,19 @@ import '../../../core/network/api_client.dart';
 import '../../../core/network/api_exceptions.dart';
 import '../../../core/notifications/notification_service.dart';
 import '../../../core/socket/socket_service.dart';
+import '../../chat/providers/active_chat_provider.dart';
+import '../data/auth_repository.dart';
 
 // ==========================================
 // 1. GLOBAL AUTH STATE
 // ==========================================
 final isAuthenticatedProvider = StateProvider<bool>((ref) => false);
 final currentUserProvider = StateProvider<Map<String, dynamic>?>((ref) => null);
+
+/// Incremented on every login, account switch, or logout so user-scoped
+/// providers (chat, jobs, notifications) automatically dispose and refetch
+/// without introducing circular imports.
+final authSessionEpochProvider = StateProvider<int>((ref) => 0);
 
 /// True when an OAuth user still needs to verify a phone number or accept terms.
 final requiresOAuthOnboardingProvider = Provider<bool>((ref) {
@@ -51,6 +58,27 @@ class AuthController {
     }
   }
 
+  void _bumpSessionEpoch() {
+    _ref.read(authSessionEpochProvider.notifier).state++;
+  }
+
+  bool _isValidCustomerSessionUser(Map<String, dynamic> userData) {
+    final activeRole = (userData['activeRole'] ?? userData['role'] ?? '')
+        .toString()
+        .trim()
+        .toUpperCase();
+    if (activeRole == kAppContext) return true;
+
+    final rawRoles = userData['roles'];
+    if (rawRoles is List) {
+      final hasCustomer = rawRoles.any(
+        (r) => r?.toString().trim().toUpperCase() == kAppContext,
+      );
+      if (hasCustomer && activeRole.isEmpty) return true;
+    }
+    return false;
+  }
+
   Future<void> checkInitialAuth() async {
     try {
       final results = await Future.wait([
@@ -75,8 +103,17 @@ class AuthController {
         }
 
         final userData = Map<String, dynamic>.from(decoded);
+        if (!_isValidCustomerSessionUser(userData)) {
+          _debugLog(
+            '⚠️ Stored session does not match $kAppContext role; clearing.',
+          );
+          await clearSession();
+          return;
+        }
+
         _ref.read(currentUserProvider.notifier).state = userData;
         _ref.read(isAuthenticatedProvider.notifier).state = true;
+        _bumpSessionEpoch();
 
         unawaited(_initRealtimeServices(userId));
       } else {
@@ -92,7 +129,11 @@ class AuthController {
     try {
       final response = await _api.dio.post(
         '/auth/login',
-        data: {'identifier': identifier.trim(), 'password': password},
+        data: {
+          'identifier': identifier.trim(),
+          'password': password,
+          'appContext': kAppContext,
+        },
       );
 
       if (response.data is! Map) {
@@ -112,7 +153,7 @@ class AuthController {
     try {
       final response = await _api.dio.post(
         '/auth/oauth/exchange',
-        data: exchangePayload,
+        data: <String, dynamic>{...exchangePayload, 'appContext': kAppContext},
       );
 
       if (response.data is! Map) {
@@ -129,6 +170,31 @@ class AuthController {
     }
   }
 
+  /// Activates a session from a typed [AuthSessionResult] returned by [AuthRepository].
+  Future<void> saveAuthSession(AuthSessionResult result) async {
+    final token = (result.token ?? '').trim();
+    final userId = (result.userId ?? result.user?['id']?.toString() ?? '')
+        .trim();
+
+    if (token.isEmpty || userId.isEmpty) {
+      throw ApiException('Сервер не вернул токен или ID пользователя');
+    }
+
+    final normalizedUser = <String, dynamic>{
+      ...?result.user,
+      'id': userId,
+      'role': result.activeRole,
+      'activeRole': result.activeRole,
+      'roles': result.roles,
+    };
+
+    await _applyNewSession(
+      token: token,
+      userId: userId,
+      userObject: normalizedUser,
+    );
+  }
+
   Future<void> saveSession(Map<String, dynamic> data) async {
     final payload = data['data'] is Map
         ? Map<String, dynamic>.from(data['data'] as Map)
@@ -137,10 +203,10 @@ class AuthController {
     final String token = (payload['accessToken'] ?? payload['token'] ?? '')
         .toString()
         .trim();
-    final Map<String, dynamic>? userObject = payload['user'] is Map
+    final Map<String, dynamic>? rawUser = payload['user'] is Map
         ? Map<String, dynamic>.from(payload['user'] as Map)
         : null;
-    final String userId = (userObject?['id'] ?? payload['userId'] ?? '')
+    final String userId = (rawUser?['id'] ?? payload['userId'] ?? '')
         .toString()
         .trim();
 
@@ -148,17 +214,52 @@ class AuthController {
       throw ApiException('Сервер не вернул токен или ID пользователя');
     }
 
+    final activeRole =
+        (payload['activeRole'] ??
+                rawUser?['activeRole'] ??
+                rawUser?['role'] ??
+                kAppContext)
+            .toString()
+            .trim()
+            .toUpperCase();
+
+    final Map<String, dynamic> userObject = <String, dynamic>{
+      ...?rawUser,
+      'id': userId,
+      'role': activeRole,
+      'activeRole': activeRole,
+      if (rawUser?['roles'] == null) 'roles': [activeRole],
+    };
+
+    await _applyNewSession(
+      token: token,
+      userId: userId,
+      userObject: userObject,
+    );
+  }
+
+  /// Persists credentials first, tears down any previous user's socket/chat
+  /// state, then publishes the new user and bumps [authSessionEpochProvider].
+  Future<void> _applyNewSession({
+    required String token,
+    required String userId,
+    required Map<String, dynamic> userObject,
+  }) async {
+    final previousUserId = _ref.read(currentUserProvider)?['id']?.toString();
+    if (previousUserId != null && previousUserId != userId) {
+      _ref.read(socketServiceProvider).disconnect();
+    }
+
     await Future.wait([
       _api.storage.write(key: _jwtKey, value: token),
       _api.storage.write(key: _userIdKey, value: userId),
-      if (userObject != null)
-        _api.storage.write(key: _userDataKey, value: jsonEncode(userObject)),
+      _api.storage.write(key: _userDataKey, value: jsonEncode(userObject)),
     ]);
 
-    if (userObject != null) {
-      _ref.read(currentUserProvider.notifier).state = userObject;
-    }
+    _ref.read(activeChatSessionProvider.notifier).state = null;
+    _ref.read(currentUserProvider.notifier).state = userObject;
     _ref.read(isAuthenticatedProvider.notifier).state = true;
+    _bumpSessionEpoch();
 
     unawaited(_initRealtimeServices(userId));
   }
@@ -203,8 +304,10 @@ class AuthController {
       _api.storage.delete(key: _userDataKey),
     ]);
 
+    _ref.read(activeChatSessionProvider.notifier).state = null;
     _ref.read(isAuthenticatedProvider.notifier).state = false;
     _ref.read(currentUserProvider.notifier).state = null;
+    _bumpSessionEpoch();
   }
 
   Future<void> _initRealtimeServices(String userId) async {
