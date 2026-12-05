@@ -31,6 +31,7 @@ android {
         targetSdk = 36
         versionCode = flutter.versionCode
         versionName = flutter.versionName
+        manifestPlaceholders["vkAppScheme"] = "vk<YOUR_REAL_VK_APP_ID>"
     }
 
     // AGP 9.0+ replacement for resourceConfigurations: strips ~70 unused Play/Material locales

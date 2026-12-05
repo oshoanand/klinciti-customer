@@ -13,7 +13,7 @@ final linkedCardsProvider = FutureProvider.autoDispose<List<LinkedCardModel>>((
   return ref.watch(paymentRepositoryProvider).fetchLinkedCards();
 });
 
-/// Tracks in-flight card or B2B invoice mutations
+/// Tracks in-flight card, cash selection, or B2B invoice mutations
 final paymentMutationProvider =
     StateNotifierProvider.autoDispose<PaymentMutationNotifier, bool>((ref) {
       return PaymentMutationNotifier(ref);
@@ -23,6 +23,23 @@ class PaymentMutationNotifier extends StateNotifier<bool> {
   final Ref _ref;
 
   PaymentMutationNotifier(this._ref) : super(false);
+
+  void _refreshAfterJobPaymentChange(String jobId) {
+    if (!mounted) return;
+    invalidateCustomerJobProviders(_ref, jobId);
+    _ref.invalidate(customerTransactionsProvider('ALL'));
+    _ref.invalidate(customerTransactionsProvider('OUTGOING'));
+  }
+
+  Future<void> selectCashForJob(String jobId) async {
+    state = true;
+    try {
+      await _ref.read(paymentRepositoryProvider).selectCashForJob(jobId);
+      _refreshAfterJobPaymentChange(jobId);
+    } finally {
+      if (mounted) state = false;
+    }
+  }
 
   Future<CardLinkInitResult> initiateCardLinking() async {
     state = true;
@@ -37,7 +54,9 @@ class PaymentMutationNotifier extends StateNotifier<bool> {
     state = true;
     try {
       await _ref.read(paymentRepositoryProvider).setDefaultCard(cardId);
-      _ref.invalidate(linkedCardsProvider);
+      if (mounted) {
+        _ref.invalidate(linkedCardsProvider);
+      }
     } finally {
       if (mounted) state = false;
     }
@@ -47,7 +66,9 @@ class PaymentMutationNotifier extends StateNotifier<bool> {
     state = true;
     try {
       await _ref.read(paymentRepositoryProvider).unlinkCard(cardId);
-      _ref.invalidate(linkedCardsProvider);
+      if (mounted) {
+        _ref.invalidate(linkedCardsProvider);
+      }
     } finally {
       if (mounted) state = false;
     }
@@ -74,8 +95,7 @@ class PaymentMutationNotifier extends StateNotifier<bool> {
             payerEmail: payerEmail,
           );
 
-      // Refresh job detail so payment_method updates immediately
-      _ref.invalidate(customerJobDetailProvider(jobId));
+      _refreshAfterJobPaymentChange(jobId);
       return result;
     } finally {
       if (mounted) state = false;
@@ -133,14 +153,15 @@ class CustomerTransactionsNotifier
             direction: arg,
           );
 
-      final existingIds = current.items.map((t) => t.id).toSet();
+      final latest = state.valueOrNull ?? current;
+      final existingIds = latest.items.map((t) => t.id).toSet();
       final uniqueNew = nextResult.items
           .where((t) => !existingIds.contains(t.id))
           .toList();
 
       state = AsyncValue.data(
-        current.copyWith(
-          items: [...current.items, ...uniqueNew],
+        latest.copyWith(
+          items: [...latest.items, ...uniqueNew],
           page: nextPage,
           total: nextResult.total,
           hasMore: nextResult.hasMore,
@@ -148,7 +169,8 @@ class CustomerTransactionsNotifier
         ),
       );
     } catch (_) {
-      state = AsyncValue.data(current.copyWith(isLoadingMore: false));
+      final latest = state.valueOrNull ?? current;
+      state = AsyncValue.data(latest.copyWith(isLoadingMore: false));
     }
   }
 }

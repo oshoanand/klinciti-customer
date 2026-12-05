@@ -20,6 +20,16 @@ final adminCashOverviewProvider = FutureProvider.autoDispose<AdminCashOverview>(
   },
 );
 
+class CashConfirmationResponse {
+  final String paymentStatus;
+  final String message;
+
+  const CashConfirmationResponse({
+    required this.paymentStatus,
+    required this.message,
+  });
+}
+
 class CashWalletRepository {
   final Dio _dio;
   CashWalletRepository(this._dio);
@@ -30,34 +40,56 @@ class CashWalletRepository {
     return <String, dynamic>{};
   }
 
-  // CUSTOMER
-  Future<String> customerConfirmCash({
+  // CUSTOMER: POST /api/jobs/:jobId/customer-confirm-cash
+  Future<CashConfirmationResponse> customerConfirmCash({
     required String jobId,
     required bool confirmed,
     String? disputeReason,
   }) async {
     try {
+      final cleanReason = disputeReason?.trim();
+      if (!confirmed && (cleanReason == null || cleanReason.length < 5)) {
+        throw ApiException('Укажите причину спора (минимум 5 символов)');
+      }
+
       final res = await _dio.post(
         '/jobs/$jobId/customer-confirm-cash',
         data: {
           'confirmed': confirmed,
-          if (disputeReason != null && disputeReason.trim().isNotEmpty)
-            'disputeReason': disputeReason.trim(),
+          if (cleanReason != null && cleanReason.isNotEmpty)
+            'disputeReason': cleanReason,
         },
       );
+
       final data = _asMap(res.data);
-      final fallback = confirmed ? 'CASH_CONFIRMED' : 'DISPUTED';
-      return (data['status'] ?? fallback).toString();
+      final fallbackStatus = confirmed ? 'CASH_CONFIRMED' : 'DISPUTED';
+      final fallbackMessage = confirmed
+          ? 'Оплата наличными подтверждена! Теперь вы можете оставить отзыв.'
+          : 'Обращение отправлено администратору.';
+
+      return CashConfirmationResponse(
+        paymentStatus:
+            (data['paymentStatus'] ?? data['status'] ?? fallbackStatus)
+                .toString()
+                .trim()
+                .toUpperCase(),
+        message: (data['message']?.toString().trim().isNotEmpty ?? false)
+            ? data['message'].toString().trim()
+            : fallbackMessage,
+      );
     } catch (e) {
       if (e is ApiException) rethrow;
       throw ApiException.fromDioException(e);
     }
   }
 
-  // WORKER
+  // WORKER: POST /api/jobs/:jobId/worker-confirm-cash
   Future<WorkerWalletModel?> workerConfirmCash(String jobId) async {
     try {
-      final res = await _dio.post('/jobs/$jobId/worker-confirm-cash');
+      final res = await _dio.post(
+        '/jobs/$jobId/worker-confirm-cash',
+        data: const <String, dynamic>{},
+      );
       final data = _asMap(res.data);
       final walletJson = data['wallet'];
       if (walletJson is Map) {
@@ -72,6 +104,7 @@ class CashWalletRepository {
     }
   }
 
+  // WORKER: GET /api/workers/:workerId/ledger
   Future<WorkerLedgerResponse> getWorkerLedger(String workerId) async {
     try {
       final res = await _dio.get('/workers/$workerId/ledger');

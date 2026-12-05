@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_lucide/flutter_lucide.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../reviews/providers/review_provider.dart';
 import '../data/cash_wallet_models.dart';
 import '../data/cash_wallet_repository.dart';
 
@@ -31,12 +32,43 @@ class _CustomerCashConfirmationCardState
     extends ConsumerState<CustomerCashConfirmationCard> {
   bool _isSubmitting = false;
 
+  Future<void> _confirmAndSubmitPayment(String amountText) async {
+    if (_isSubmitting) return;
+
+    final approved = await showDialog<bool>(
+      context: context,
+      builder: (dialogCtx) => AlertDialog(
+        title: const Text('Подтвердить оплату наличными?'),
+        content: Text(
+          'Подтвердите, что вы передали исполнителю $amountText наличными. После этого заказ будет считаться полностью оплаченным, и откроется форма отзыва.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogCtx, false),
+            child: const Text('Отмена'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: const Color(0xFF0F172A),
+            ),
+            onPressed: () => Navigator.pop(dialogCtx, true),
+            child: const Text('Да, оплачено'),
+          ),
+        ],
+      ),
+    );
+
+    if (approved == true && mounted) {
+      await _submit(confirmed: true);
+    }
+  }
+
   Future<void> _submit({required bool confirmed, String? disputeReason}) async {
     if (_isSubmitting) return;
     setState(() => _isSubmitting = true);
 
     try {
-      await ref
+      final result = await ref
           .read(cashWalletRepositoryProvider)
           .customerConfirmCash(
             jobId: widget.jobId,
@@ -44,16 +76,16 @@ class _CustomerCashConfirmationCardState
             disputeReason: disputeReason,
           );
       if (!mounted) return;
+
+      // Immediately unlock or refresh payment-gated review state
+      ref.invalidate(jobReviewStatusProvider(widget.jobId));
+
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           backgroundColor: confirmed
               ? const Color(0xFF059669)
               : const Color(0xFFD97706),
-          content: Text(
-            confirmed
-                ? 'Оплата наличными подтверждена. Спасибо!'
-                : 'Обращение отправлено администратору.',
-          ),
+          content: Text(result.message),
         ),
       );
       widget.onStatusUpdated();
@@ -71,6 +103,8 @@ class _CustomerCashConfirmationCardState
   }
 
   Future<void> _openDisputeSheet() async {
+    if (_isSubmitting) return;
+
     final reason = await showModalBottomSheet<String>(
       context: context,
       useRootNavigator: true,
@@ -113,6 +147,10 @@ class _CustomerCashConfirmationCardState
         title: 'Спор на рассмотрении',
         subtitle: hasReason ? widget.cashDisputeReason!.trim() : 'Администратор Klinciti проверяет детали оплаты и свяжется с вами.',
       );
+    }
+
+    if (status != 'CASH_DUE') {
+      return const SizedBox.shrink();
     }
 
     return Container(
@@ -175,7 +213,9 @@ class _CustomerCashConfirmationCardState
                   borderRadius: BorderRadius.circular(14),
                 ),
               ),
-              onPressed: _isSubmitting ? null : () => _submit(confirmed: true),
+              onPressed: _isSubmitting
+                  ? null
+                  : () => _confirmAndSubmitPayment(amountText),
               icon: _isSubmitting
                   ? const SizedBox(
                       width: 18,
@@ -297,9 +337,15 @@ class _CashDisputeSheetState extends State<_CashDisputeSheet> {
             TextField(
               controller: _controller,
               maxLines: 3,
-              onChanged: (_) {
-                if (_errorText != null) {
-                  setState(() => _errorText = null);
+              maxLength: 500,
+              onChanged: (value) {
+                final shouldClearPreset =
+                    _selectedPreset != null && value.trim() != _selectedPreset;
+                if (_errorText != null || shouldClearPreset) {
+                  setState(() {
+                    _errorText = null;
+                    if (shouldClearPreset) _selectedPreset = null;
+                  });
                 }
               },
               decoration: InputDecoration(

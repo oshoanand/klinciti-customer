@@ -7,6 +7,7 @@
 
     <!-- Network communication with backend & Firebase -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
     <!-- Camera capture for order photos (hardware marked optional below) -->
     <uses-permission android:name="android.permission.CAMERA" />
@@ -26,10 +27,8 @@
         android:name="android.permission.READ_MEDIA_VIDEO"
         tools:node="remove" />
 
-    <!-- Heads-up Push Notifications (Android 13+) -->
+    <!-- Heads-up Push Notifications (Android 13+) & vibration -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-
-    <!-- Notification vibration -->
     <uses-permission android:name="android.permission.VIBRATE" />
 
     <!-- Prevent Play Store from filtering out devices without a camera -->
@@ -51,12 +50,17 @@
         <!-- FIREBASE CLOUD MESSAGING CONFIGURATION                         -->
         <!-- ============================================================== -->
 
-        <!-- FCM Default Icon -->
+        <!-- TODO: Replace with monochrome white drawable (@drawable/ic_stat_klinciti) before Play Store release -->
         <meta-data
             android:name="com.google.firebase.messaging.default_notification_icon"
             android:resource="@mipmap/launcher_icon" />
 
-        <!-- FCM Default Channel ID for Android 8.0+ -->
+        <!-- Brand accent tint for Android notification shade (requires res/values/colors.xml) -->
+        <meta-data
+            android:name="com.google.firebase.messaging.default_notification_color"
+            android:resource="@color/notification_accent" />
+
+        <!-- Matches backend FCM_CHANNELS.URGENT & NotificationService._urgentChannelId -->
         <meta-data
             android:name="com.google.firebase.messaging.default_notification_channel_id"
             android:value="klinciti_high_priority" />
@@ -102,8 +106,8 @@
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
-                <!-- Replace with vk<YOUR_VK_APP_ID> matching VK_ID_REDIRECT_URI -->
-                <data android:scheme="vkYOUR_VK_APP_ID" android:host="vk.ru" />
+                <!-- Inject via build.gradle manifestPlaceholders["vkAppScheme"] = "vk12345678" -->
+                <data android:scheme="${vkAppScheme}" android:host="vk.ru" />
             </intent-filter>
         </activity>
 
@@ -117,14 +121,22 @@
             <action android:name="android.intent.action.PROCESS_TEXT" />
             <data android:mimeType="text/plain" />
         </intent>
-        <!-- Phone dialer for calling assigned workers -->
+        <!-- Phone dialer for calling assigned workers (Android 11+ package visibility) -->
         <intent>
             <action android:name="android.intent.action.DIAL" />
+            <data android:scheme="tel" />
         </intent>
-        <!-- External browser for T-Bank checkout & card linking -->
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="tel" />
+        </intent>
+        <!-- External browser & Custom Tabs for OAuth, T-Bank checkout & card linking -->
         <intent>
             <action android:name="android.intent.action.VIEW" />
             <data android:scheme="https" />
+        </intent>
+        <intent>
+            <action android:name="android.support.customtabs.action.CustomTabsService" />
         </intent>
     </queries>
 </manifest>

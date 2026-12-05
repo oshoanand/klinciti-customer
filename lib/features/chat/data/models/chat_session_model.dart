@@ -28,30 +28,28 @@ class ChatSessionModel {
   });
 
   factory ChatSessionModel.fromJson(Map<String, dynamic> json) {
-    // Parse name and avatar safely
-    final rawName = json['partnerName']?.toString().trim();
-    final rawAvatar = json['partnerAvatar']?.toString().trim();
-    final rawLastMessage = json['lastMessage']?.toString().trim();
-
     return ChatSessionModel(
-      id: json['id']?.toString() ?? '',
-      partnerId: json['partnerId']?.toString() ?? '',
-      partnerName: (rawName != null && rawName.isNotEmpty) ? rawName : null,
-      partnerAvatar: (rawAvatar != null && rawAvatar.isNotEmpty)
-          ? rawAvatar
-          : null,
-      partnerRole: json['partnerRole']?.toString(),
-      lastMessage: (rawLastMessage != null && rawLastMessage.isNotEmpty)
-          ? rawLastMessage
-          : null,
+      id: (json['id'] ?? '').toString().trim(),
+      partnerId: (json['partnerId'] ?? json['partner_id'] ?? '')
+          .toString()
+          .trim(),
+      partnerName: _cleanString(json['partnerName'] ?? json['partner_name']),
+      partnerAvatar: _cleanString(
+        json['partnerAvatar'] ??
+            json['partner_avatar'] ??
+            json['partnerImage'] ??
+            json['partner_image'],
+      ),
+      partnerRole: _cleanString(json['partnerRole'] ?? json['partner_role']),
+      lastMessage: _cleanString(json['lastMessage'] ?? json['last_message']),
       updatedAt:
-          json['updatedAt']?.toString() ??
+          _cleanString(json['updatedAt'] ?? json['updated_at']) ??
           DateTime.now().toUtc().toIso8601String(),
-      unreadCount: int.tryParse(json['unreadCount']?.toString() ?? '0') ?? 0,
-      isOnline: _parseBool(json['isOnline']),
-      isTyping: _parseBool(json['isTyping']),
-      lastSeen: json['lastSeen']?.toString(),
-      isAdmin: _parseBool(json['isAdmin']),
+      unreadCount: _parseInt(json['unreadCount'] ?? json['unread_count']),
+      isOnline: _parseBool(json['isOnline'] ?? json['is_online']),
+      isTyping: _parseBool(json['isTyping'] ?? json['is_typing']),
+      lastSeen: _cleanString(json['lastSeen'] ?? json['last_seen']),
+      isAdmin: _parseBool(json['isAdmin'] ?? json['is_admin']),
     );
   }
 
@@ -84,6 +82,7 @@ class ChatSessionModel {
     bool? isOnline,
     bool? isTyping,
     String? lastSeen,
+    bool clearLastSeen = false,
     bool? isAdmin,
   }) {
     return ChatSessionModel(
@@ -97,16 +96,30 @@ class ChatSessionModel {
       unreadCount: unreadCount ?? this.unreadCount,
       isOnline: isOnline ?? this.isOnline,
       isTyping: isTyping ?? this.isTyping,
-      lastSeen: lastSeen ?? this.lastSeen,
+      lastSeen: clearLastSeen ? null : (lastSeen ?? this.lastSeen),
       isAdmin: isAdmin ?? this.isAdmin,
     );
+  }
+
+  static String? _cleanString(dynamic value) {
+    if (value == null) return null;
+    final trimmed = value.toString().trim();
+    if (trimmed.isEmpty || trimmed.toLowerCase() == 'null') return null;
+    return trimmed;
+  }
+
+  static int _parseInt(dynamic value) {
+    if (value is int) return value;
+    if (value is num) return value.toInt();
+    if (value is String) return int.tryParse(value.trim()) ?? 0;
+    return 0;
   }
 
   static bool _parseBool(dynamic value) {
     if (value is bool) return value;
     if (value is int) return value == 1;
     if (value is String) {
-      final lower = value.toLowerCase();
+      final lower = value.trim().toLowerCase();
       return lower == 'true' || lower == '1';
     }
     return false;

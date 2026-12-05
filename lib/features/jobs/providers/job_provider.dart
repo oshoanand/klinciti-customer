@@ -4,10 +4,38 @@ import 'dart:io';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../auth/providers/auth_provider.dart';
+import '../../reviews/providers/review_provider.dart';
 import '../data/job_model.dart';
 import '../data/job_repository.dart';
 
 export '../data/job_model.dart';
+
+const List<String> kCustomerJobListStatuses = [
+  'ALL',
+  'PENDING',
+  'ACCEPTED',
+  'ONGOING',
+  'PAYMENT_PENDING',
+  'PAID',
+  'COMPLETED',
+  'DISPUTED',
+  'CANCELLED',
+  'REFUSED',
+];
+
+/// Shared cache invalidation helper for job, payment, and notification updates
+void invalidateCustomerJobProviders(Ref ref, [String? jobId]) {
+  ref.invalidate(customerJobStatsProvider);
+  if (jobId != null && jobId.trim().isNotEmpty) {
+    final cleanId = jobId.trim();
+    ref.invalidate(customerJobDetailProvider(cleanId));
+    ref.invalidate(jobReviewStatusProvider(cleanId));
+  }
+
+  for (final status in kCustomerJobListStatuses) {
+    ref.invalidate(customerJobsListProvider(status));
+  }
+}
 
 // ==========================================
 // 1. READ PROVIDERS (AUTH & SESSION SCOPED)
@@ -171,26 +199,12 @@ class CustomerJobMutationNotifier extends StateNotifier<bool> {
 
   void _invalidateJobProviders([String? jobId]) {
     if (!mounted) return;
+    invalidateCustomerJobProviders(_ref, jobId);
+  }
 
-    _ref.invalidate(customerJobStatsProvider);
-    if (jobId != null && jobId.isNotEmpty) {
-      _ref.invalidate(customerJobDetailProvider(jobId));
-    }
-
-    for (final status in const [
-      'ALL',
-      'PENDING',
-      'ACCEPTED',
-      'ONGOING',
-      'PAYMENT_PENDING',
-      'PAID',
-      'COMPLETED',
-      'DISPUTED',
-      'CANCELLED',
-      'REFUSED',
-    ]) {
-      _ref.invalidate(customerJobsListProvider(status));
-    }
+  /// Call after returning from T-Bank WebView so payment status & review CTA unlock immediately
+  void refreshJobAfterPayment(String jobId) {
+    _invalidateJobProviders(jobId);
   }
 
   Future<String> cancelJob(String jobId) async {
@@ -261,6 +275,7 @@ class CustomerJobMutationNotifier extends StateNotifier<bool> {
                 ? null
                 : cleanBudget,
             city: (cleanCity == null || cleanCity.isEmpty) ? null : cleanCity,
+            paymentMethod: paymentMethod,
             localPhotos: localPhotos,
           );
 
@@ -312,6 +327,7 @@ class CustomerJobMutationNotifier extends StateNotifier<bool> {
                 ? null
                 : cleanBudget,
             city: (cleanCity == null || cleanCity.isEmpty) ? null : cleanCity,
+            paymentMethod: paymentMethod,
             existingPhotos: existingPhotos,
             newPhotos: newPhotos,
           );

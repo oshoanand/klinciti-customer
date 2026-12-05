@@ -11,6 +11,8 @@ import '../../cash_wallet/data/cash_wallet_models.dart';
 import '../../cash_wallet/presentation/customer_cash_confirmation_card.dart';
 import '../../chat/providers/chat_sessions_provider.dart';
 import '../../payments/providers/payment_preferences_provider.dart';
+import '../../reviews/presentation/job_review_section.dart';
+import '../../reviews/providers/review_provider.dart';
 import '../providers/job_provider.dart';
 import 'widgets/payment_method_selector.dart';
 
@@ -64,6 +66,7 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen>
 
   void _refreshJobAndLists() {
     ref.invalidate(customerJobDetailProvider(widget.jobId));
+    ref.invalidate(jobReviewStatusProvider(widget.jobId));
     ref.invalidate(customerJobStatsProvider);
     ref.invalidate(customerPaymentPreferencesProvider);
     for (final status in const [
@@ -429,6 +432,15 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen>
                           onStatusUpdated: _refreshJobAndLists,
                           cashDisputeReason: job.cashDisputeReason,
                         ),
+                    ],
+
+                    // 2C. Optional Payment-Gated Worker Review (Create, Edit, Reply-Locked Soft Delete)
+                    if (job.status == 'COMPLETED') ...[
+                      const SizedBox(height: 16),
+                      JobReviewSection(
+                        jobId: job.id,
+                        workerName: job.workerName,
+                      ),
                     ],
 
                     const SizedBox(height: 16),

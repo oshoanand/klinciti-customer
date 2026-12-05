@@ -139,7 +139,7 @@ class JobRepository {
   }) async {
     try {
       final response = await _api.dio.post(
-        '/payments/tinkoff/init', // keep your existing endpoint path if different
+        '/payments/tinkoff/init',
         data: {
           'jobId': jobId,
           if (savedCardId != null && savedCardId.trim().isNotEmpty)
@@ -185,7 +185,6 @@ class JobRepository {
     required List<File> localPhotos,
   }) async {
     try {
-      // 1. Upload all local photos in parallel using presigned URLs
       final List<String> uploadedUrls = await Future.wait(
         localPhotos.map(
           (file) => _uploader.uploadFileDirectly(
@@ -199,7 +198,6 @@ class JobRepository {
         ),
       );
 
-      // 2. Parse optional budget string safely into RUB and integer kopeks
       final cleanBudget = budget?.replaceAll(RegExp(r'[^\d.]'), '').trim();
       final double? parsedBudget =
           (cleanBudget != null && cleanBudget.isNotEmpty)
@@ -209,7 +207,6 @@ class JobRepository {
           ? (parsedBudget * 100).round()
           : null;
 
-      // 3. Submit job payload matching backend CreateJobSchema
       final response = await _api.dio.post(
         '/jobs/create',
         data: {
@@ -219,7 +216,6 @@ class JobRepository {
           'pickup_address': address.trim(),
           'timing': timing,
           'photos': uploadedUrls,
-
           if (parsedBudget != null && parsedBudget > 0) 'budget': parsedBudget,
           if (totalAmountKopeks != null)
             'total_amount_kopeks': totalAmountKopeks,
@@ -253,7 +249,6 @@ class JobRepository {
     required List<File> newPhotos,
   }) async {
     try {
-      // 1. Upload any newly added local photos to MinIO in parallel
       final List<String> uploadedUrls = newPhotos.isEmpty
           ? const []
           : await Future.wait(
@@ -271,7 +266,6 @@ class JobRepository {
 
       final allPhotos = [...existingPhotos, ...uploadedUrls];
 
-      // 2. Parse optional budget string safely into RUB and integer kopeks
       final cleanBudget = budget?.replaceAll(RegExp(r'[^\d.]'), '').trim();
       final double? parsedBudget =
           (cleanBudget != null && cleanBudget.isNotEmpty)
@@ -281,7 +275,6 @@ class JobRepository {
           ? (parsedBudget * 100).round()
           : null;
 
-      // 3. Send PATCH request matching backend UpdateJobSchema
       final response = await _api.dio.patch(
         '/jobs/$jobId',
         data: {
@@ -296,7 +289,6 @@ class JobRepository {
               : null,
           if (totalAmountKopeks != null)
             'total_amount_kopeks': totalAmountKopeks,
-
           if (city != null && city.trim().isNotEmpty) 'city': city.trim(),
         },
       );

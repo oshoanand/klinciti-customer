@@ -328,7 +328,9 @@ class _CustomerTransactionTile extends StatelessWidget {
                           ? LucideIcons.arrow_down_left
                           : (tx.paymentMethod == 'B2B_INVOICE'
                                 ? LucideIcons.file_text
-                                : LucideIcons.credit_card),
+                                : (tx.paymentMethod == 'CASH'
+                                      ? LucideIcons.banknote
+                                      : LucideIcons.credit_card)),
                       size: 20,
                       color: isIncoming ? Colors.green : Colors.indigo,
                     ),
@@ -437,6 +439,10 @@ class _CustomerTransactionTile extends StatelessWidget {
       case 'REJECTED':
         color = Colors.red;
         label = 'Отменено';
+        break;
+      case 'CASH_CONFIRMED':
+        color = Colors.teal;
+        label = 'Наличными';
         break;
       default:
         color = Colors.blueGrey;
